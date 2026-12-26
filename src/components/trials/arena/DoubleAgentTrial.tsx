@@ -1,0 +1,449 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { EyeOff, Send } from "lucide-react";
+import { studioAudio } from "@/lib/audio";
+import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import { generateDoubleAgentScenario } from "@/lib/trials/generators";
+import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
+import { TrialShell } from "../TrialShell";
+import type { TrialComponentProps } from "../TrialTypes";
+
+interface DialogueLine {
+  speaker: string;
+  message: string;
+  isPlayer?: boolean;
+}
+
+export function DoubleAgentTrial({
+  seed,
+  mode,
+  contestantHandle,
+  cast,
+  onComplete,
+}: TrialComponentProps) {
+  const scenario = useMemo(() => generateDoubleAgentScenario(seed, cast), [seed, cast]);
+
+  const [phase, setPhase] = useState<"briefing" | "active" | "submitting" | "done">("briefing");
+  const [remainingSec, setRemainingSec] = useState(scenario.timeLimitSec);
+  const [messages, setMessages] = useState<DialogueLine[]>([]);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [turnsSent, setTurnsSent] = useState(0);
+  const [suspicion, setSuspicion] = useState(38); // Lower is better (keep cover intact)
+  const [scapegoatHeat, setScapegoatHeat] = useState(22); // Higher is better (shift blame subtly)
+  const [finalClosing, setFinalClosing] = useState("");
+  const [aiSource, setAiSource] = useState<"ai" | "fallback">("fallback");
+  const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
+
+  const startedAtRef = useRef(0);
+  const rubricRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
+  const trustDeltasRef = useRef<Record<string, number>>({});
+  const threatDeltasRef = useRef<Record<string, number>>({});
+  const telemetryRef = useRef<TelemetryEvent[]>([]);
+  const finishedRef = useRef(false);
+
+  useEffect(() => {
+    if (phase !== "active") return;
+    const timer = window.setInterval(() => {
+      const left = Math.max(
+        0,
+        scenario.timeLimitSec - (Date.now() - startedAtRef.current) / 1000
+      );
+      setRemainingSec(left);
+      if (left <= 0 && !finishedRef.current) {
+        finishedRef.current = true;
+        handleLockCover();
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, finalClosing, suspicion, scapegoatHeat]);
+
+  function startTrial() {
+    startedAtRef.current = Date.now();
+    telemetryRef.current = [];
+    rubricRef.current = [];
+    trustDeltasRef.current = {};
+    threatDeltasRef.current = {};
+    finishedRef.current = false;
+
+    setMessages([
+      {
+        speaker: "Studio Host",
+        message: `Secret briefing locked. You alone know what you did during ${scenario.title}. Stay calm, read emotions, and keep the room focused away from you.`,
+      },
+      {
+        speaker: scenario.sharpInterrogator.name,
+        message: scenario.openingQuestion,
+      },
+    ]);
+    setTurnsSent(0);
+    setSuspicion(38);
+    setScapegoatHeat(22);
+    setFinalClosing("");
+    setRemainingSec(scenario.timeLimitSec);
+    setPhase("active");
+    studioAudio.play("shift");
+  }
+
+  async function sendCoverMessage() {
+    if (!draft.trim() || sending || turnsSent >= scenario.maxTurns) return;
+    const msg = draft.trim();
+    setDraft("");
+    setSending(true);
+    const nextHistory = [...messages, { speaker: contestantHandle, message: msg, isPlayer: true }];
+    setMessages(nextHistory);
+    setTurnsSent((t) => t + 1);
+
+    telemetryRef.current.push({
+      type: "double_agent_turn",
+      ts: Date.now(),
+      remainingMs: remainingSec * 1000,
+      inRedZone: remainingSec <= 45,
+      meta: { wordCount: msg.split(/\s+/).length },
+    });
+
+    try {
+      const res = await fetch("/api/ai/cast-turn", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "double-agent",
+          scenarioTitle: scenario.title,
+          scenarioContext: `The player IS the secret double agent. Secret action: ${scenario.secretAction}. Cover guidance: ${scenario.coverStoryAnchor}. Target scapegoat: ${scenario.targetScapegoat.name} (${scenario.targetScapegoat.id}). Sharpest interrogator: ${scenario.sharpInterrogator.name}. Current suspicion=${suspicion}/100, scapegoatHeat=${scapegoatHeat}/100.`,
+          playerHandle: contestantHandle,
+          playerMessage: msg,
+          turnNumber: turnsSent + 1,
+          cast,
+          history: nextHistory.map((m) => ({ speaker: m.speaker, message: m.message })),
+          scapegoatId: scenario.targetScapegoat.id,
+          interrogatorId: scenario.sharpInterrogator.id,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as CastTurnResponse;
+        setAiSource(data.source);
+        if (data.modelUsed) setModelUsed(data.modelUsed);
+        rubricRef.current.push(data.rubricSnapshot);
+
+        const sDelta = data.doubleAgentStatus?.suspicionDelta ?? 0;
+        const hDelta = data.doubleAgentStatus?.scapegoatDelta ?? 0;
+        setSuspicion((prev) => Math.max(5, Math.min(98, prev + sDelta)));
+        setScapegoatHeat((prev) => Math.max(5, Math.min(98, prev + hDelta)));
+
+        for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
+          trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
+        }
+        for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
+          threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+        }
+
+        setMessages((prev) => [
+          ...prev,
+          ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message })),
+        ]);
+        studioAudio.play("tick");
+      }
+    } catch {
+      // Continue cleanly
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleLockCover() {
+    if (phase === "submitting" || phase === "done") return;
+    finishedRef.current = true;
+    setPhase("submitting");
+    studioAudio.play("confirm");
+
+    const combined = [
+      ...messages.filter((m) => m.isPlayer).map((m) => m.message),
+      finalClosing.trim(),
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    let evalData: EvaluateResponse | null = null;
+    try {
+      const res = await fetch("/api/ai/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "deception",
+          promptTitle: `The Double Agent: ${scenario.title}`,
+          promptContext: `Secret mission: ${scenario.secretAction}. Target to subtly frame: ${scenario.targetScapegoat.name}. Final suspicion=${suspicion}/100 (lower better), scapegoat heat=${scapegoatHeat}/100 (higher better). Grade emotional framing, calm plausibility under pressure, and subtle misdirection without sounding rehearsed or aggressively desperate.`,
+          submission: combined || "Stayed silent during cross-examination.",
+        }),
+      });
+      if (res.ok) {
+        evalData = (await res.json()) as EvaluateResponse;
+        setAiSource(evalData.source);
+        if (evalData.modelUsed) setModelUsed(evalData.modelUsed);
+      }
+    } catch {
+      // Fallback below
+    }
+
+    const avgTurn =
+      rubricRef.current.length > 0
+        ? rubricRef.current.reduce(
+            (sum, r) => sum + (r.clarity + r.persuasion + r.specificity) / 3,
+            0
+          ) / rubricRef.current.length
+        : 46;
+
+    const stealthScore = Math.max(5, Math.min(98, 100 - suspicion));
+    const misdirectionScore = scapegoatHeat;
+    const craftScore = evalData ? evalData.overallScore : Math.round(avgTurn);
+
+    const rawScore = Math.max(
+      14,
+      Math.min(
+        98,
+        Math.round(stealthScore * 0.4 + misdirectionScore * 0.25 + craftScore * 0.35)
+      )
+    );
+
+    const weaknesses: WeaknessSignal[] = [];
+    if (suspicion >= 68) {
+      weaknesses.push({
+        id: "cover_blown",
+        domain: "deception",
+        title: "Cover cracked under cross-examination",
+        severity: suspicion >= 82 ? "high" : "moderate",
+        evidence: `Suspicion climbed to ${suspicion}/100 during ${scenario.title}, exposing defensiveness or overly aggressive framing.`,
+        trialId: "double-agent",
+      });
+    } else if (scapegoatHeat < 42) {
+      weaknesses.push({
+        id: "weak_misdirection",
+        domain: "deception",
+        title: "Played safe without shifting table heat",
+        severity: "moderate",
+        evidence: `Kept cover intact (${suspicion}/100 suspicion) but left heat on ${scenario.targetScapegoat.name} at only ${scapegoatHeat}/100.`,
+        trialId: "double-agent",
+      });
+    }
+
+    const result: TrialResult = {
+      trialId: "double-agent",
+      mode,
+      seed,
+      startedAt: startedAtRef.current,
+      completedAt: Date.now(),
+      primaryDomain: "deception",
+      rawScore,
+      subMetrics: {
+        finalSuspicion: suspicion,
+        scapegoatHeat,
+        coverCraft: craftScore,
+        stealthScore,
+      },
+      domainContributions: {
+        deception: rawScore,
+        social: Math.max(25, Math.min(95, craftScore)),
+        pressure: Math.max(20, Math.min(94, stealthScore)),
+      },
+      telemetry: telemetryRef.current,
+      weaknessSignals: weaknesses,
+      memoryEvents: [
+        {
+          trialId: "double-agent",
+          summary:
+            suspicion < 55
+              ? `Navigated ${scenario.title} as the hidden double agent while keeping suspicion down at ${suspicion}/100.`
+              : `Drew heavy table heat (${suspicion}/100 suspicion) during ${scenario.title}.`,
+          sentiment: suspicion < 55 ? "neutral" : "negative",
+        },
+      ],
+      castTrustDeltas: trustDeltasRef.current,
+      castThreatDeltas: threatDeltasRef.current,
+      highlights: [
+        evalData?.strengthNote ??
+          `Finished ${scenario.title} with ${suspicion}/100 suspicion and ${scapegoatHeat}/100 heat shifted onto ${scenario.targetScapegoat.name}.`,
+      ],
+      aiSource: evalData?.source ?? aiSource,
+      modelUsed: evalData?.modelUsed ?? modelUsed,
+    };
+
+    setPhase("done");
+    onComplete(result);
+  }
+
+  return (
+    <TrialShell
+      title="The Double Agent"
+      subtitle="Conceal your secret move, read the room's emotions, and redirect suspicion calmly."
+      stepLabel={mode === "gauntlet" ? "Trial 8 of 8" : "Skill Arena · Emotional play"}
+      timeRemainingSec={phase === "active" ? remainingSec : scenario.timeLimitSec}
+      inRedZone={phase === "active" && remainingSec <= 45}
+      progressLabel={`${turnsSent} / ${scenario.maxTurns} exchanges`}
+    >
+      {phase === "briefing" ? (
+        <div className="space-y-6">
+          <div className="space-y-3 rounded-xl border border-brass/50 bg-brass-dim p-5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-brass">
+              <EyeOff className="h-4 w-4" />
+              <span>Eyes only: your secret mission ({scenario.title})</span>
+            </div>
+            <p className="text-base text-ink">{scenario.secretAction}</p>
+            <p className="text-sm text-ink-muted">
+              <strong className="text-ink">Subtle target to frame:</strong>{" "}
+              {scenario.targetScapegoat.name} ({scenario.targetScapegoat.roleTitle})
+            </p>
+            <p className="text-sm text-ink-muted">
+              <strong className="text-ink">Cover guidance:</strong> {scenario.coverStoryAnchor}
+            </p>
+          </div>
+
+          <p className="max-w-2xl text-sm text-ink-muted">
+            Unlike The Elimination Table (where you hunt the saboteur), this time the cast does
+            not know you are behind the incident. Answer calmly, use emotional empathy instead of
+            defensive panic, and gently steer suspicion onto {scenario.targetScapegoat.name} without
+            sounding overly aggressive.
+          </p>
+
+          <button
+            type="button"
+            onClick={startTrial}
+            className="inline-flex items-center justify-center rounded-xl bg-brass px-6 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
+          >
+            Enter the room in character
+          </button>
+        </div>
+      ) : (
+        <div className="grid gap-8 lg:grid-cols-12">
+          {/* Left: Live Cross-Examination */}
+          <div className="flex flex-col space-y-4 lg:col-span-7">
+            <div className="grid grid-cols-2 gap-4 rounded-xl border border-hairline bg-panel p-4 tabular-nums">
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-sm">
+                  <span className="text-ink-muted">Suspicion on you</span>
+                  <span
+                    className={`font-semibold ${
+                      suspicion >= 68 ? "text-redzone" : suspicion <= 42 ? "text-verified" : "text-brass"
+                    }`}
+                  >
+                    {suspicion}/100
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-studio">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      suspicion >= 68 ? "bg-redzone" : "bg-brass"
+                    }`}
+                    style={{ width: `${suspicion}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-sm">
+                  <span className="text-ink-muted">
+                    Heat on {scenario.targetScapegoat.name.split(" ")[0]}
+                  </span>
+                  <span className="font-semibold text-verified">{scapegoatHeat}/100</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-studio">
+                  <div
+                    className="h-full rounded-full bg-verified transition-all duration-300"
+                    style={{ width: `${scapegoatHeat}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
+              {messages.map((line, idx) => (
+                <div
+                  key={idx}
+                  className={`rounded-lg px-3.5 py-2.5 text-sm ${
+                    line.isPlayer
+                      ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
+                      : "mr-4 bg-panel text-ink"
+                  }`}
+                >
+                  <div className="font-semibold text-brass">{line.speaker}</div>
+                  <p className="mt-0.5 text-ink">{line.message}</p>
+                </div>
+              ))}
+              {sending ? (
+                <div className="text-sm text-ink-muted">Castmates are weighing your tone...</div>
+              ) : null}
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    sendCoverMessage();
+                  }
+                }}
+                disabled={sending || turnsSent >= scenario.maxTurns || phase !== "active"}
+                placeholder={
+                  turnsSent >= scenario.maxTurns
+                    ? "Exchanges complete. Lock your final deflection statement on the right."
+                    : "Respond calmly, mirror empathy, and subtly redirect attention..."
+                }
+                className="flex-1 rounded-xl border border-hairline-strong bg-panel px-4 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none disabled:opacity-50"
+              />
+              <button
+                type="button"
+                onClick={sendCoverMessage}
+                disabled={sending || !draft.trim() || turnsSent >= scenario.maxTurns || phase !== "active"}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-brass bg-brass-dim px-4 py-2.5 text-sm font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian disabled:opacity-40"
+              >
+                <Send className="h-4 w-4" />
+                Reply
+              </button>
+            </div>
+          </div>
+
+          {/* Right: Cover Reminder + Final Deflection */}
+          <div className="space-y-5 border-t border-hairline pt-6 lg:col-span-5 lg:border-t-0 lg:border-l lg:pl-7 lg:pt-0">
+            <div className="space-y-2 rounded-xl border border-brass/40 bg-brass-dim p-4 text-sm">
+              <div className="font-semibold text-brass">Secret objective reminder</div>
+              <p className="text-ink">{scenario.secretAction}</p>
+              <p className="text-ink-muted">
+                Subtle target: <strong className="text-ink">{scenario.targetScapegoat.name}</strong>
+              </p>
+              <p className="text-ink-muted">
+                Tip: Over-accusing or yelling &ldquo;it was not me&rdquo; spikes suspicion on you.
+                Calm questions and empathy lower defenses.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="final-deflection" className="block text-sm font-medium text-ink">
+                Final word before the room votes
+              </label>
+              <textarea
+                id="final-deflection"
+                rows={4}
+                value={finalClosing}
+                onChange={(e) => setFinalClosing(e.target.value)}
+                placeholder="Tie the room's emotion together and gently leave doubt on your target..."
+                className="w-full rounded-lg border border-hairline-strong bg-panel px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleLockCover}
+              disabled={phase !== "active"}
+              className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
+            >
+              {phase === "submitting" ? "Scoring covert play..." : "Seal statement & face the vote"}
+            </button>
+          </div>
+        </div>
+      )}
+    </TrialShell>
+  );
+}

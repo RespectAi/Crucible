@@ -1,0 +1,382 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ShieldCheck } from "lucide-react";
+import { studioAudio } from "@/lib/audio";
+import {
+  analyzeRedlineTelemetry,
+  buildWeaknessFromRedline,
+} from "@/lib/telemetry";
+import {
+  generateRedlineConfig,
+  type RedlineAction,
+  type RedlineFaultEvent,
+} from "@/lib/trials/generators";
+import type { TelemetryEvent, TrialResult } from "@/lib/types";
+import { TrialShell } from "../TrialShell";
+import type { TrialComponentProps } from "../TrialTypes";
+
+interface ActiveFault extends RedlineFaultEvent {
+  spawnedAtMs: number;
+  expiresAtMs: number;
+}
+
+const ACTION_BUTTONS: Array<{ id: RedlineAction; label: string }> = [
+  { id: "purge", label: "Purge" },
+  { id: "reroute", label: "Reroute" },
+  { id: "stabilize", label: "Stabilize" },
+  { id: "ignore", label: "Dismiss ghost" },
+];
+
+export function RedlineControlTrial({
+  seed,
+  mode,
+  onComplete,
+}: TrialComponentProps) {
+  const config = useMemo(() => generateRedlineConfig(seed), [seed]);
+  const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [activeFaults, setActiveFaults] = useState<ActiveFault[]>([]);
+  const [scoreStats, setScoreStats] = useState({ resolved: 0, errors: 0, missed: 0 });
+  const [feedback, setFeedback] = useState<{ station: number; ok: boolean } | null>(null);
+
+  const startedAtRef = useRef<number>(0);
+  const spawnedIdsRef = useRef<Set<string>>(new Set());
+  const telemetryRef = useRef<TelemetryEvent[]>([]);
+  const finishedRef = useRef(false);
+
+  const timeRemainingSec = Math.max(0, config.durationSec - elapsedSec);
+  const inRedZone = phase === "active" && elapsedSec >= config.redZoneStartSec;
+
+  useEffect(() => {
+    if (phase !== "active") return;
+
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      const elapsed = (now - startedAtRef.current) / 1000;
+      setElapsedSec(elapsed);
+
+      if (elapsed >= config.redZoneStartSec && Math.floor(elapsed) !== Math.floor(elapsed - 0.1)) {
+        studioAudio.play("redzone");
+      }
+
+      // Spawn scheduled faults whose spawn time has arrived
+      const newlySpawned: ActiveFault[] = [];
+      for (const item of config.schedule) {
+        if (item.spawnAtSec <= elapsed && !spawnedIdsRef.current.has(item.id)) {
+          spawnedIdsRef.current.add(item.id);
+          newlySpawned.push({
+            ...item,
+            spawnedAtMs: now,
+            expiresAtMs: now + item.ttlSec * 1000,
+          });
+        }
+      }
+
+      if (newlySpawned.length > 0) {
+        studioAudio.play("alert");
+      }
+
+      setActiveFaults((prev) => {
+        const stillLive: ActiveFault[] = [];
+        let expiredRealCount = 0;
+
+        for (const f of prev) {
+          if (now >= f.expiresAtMs) {
+            if (f.priority !== "noise") {
+              expiredRealCount += 1;
+              telemetryRef.current.push({
+                type: "fault_action",
+                ts: now,
+                reactionMs: f.ttlSec * 1000,
+                remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
+                inRedZone: elapsed >= config.redZoneStartSec,
+                correct: false,
+                meta: { priority: f.priority, reason: "timeout" },
+              });
+            }
+          } else {
+            stillLive.push(f);
+          }
+        }
+
+        if (expiredRealCount > 0) {
+          setScoreStats((s) => ({ ...s, missed: s.missed + expiredRealCount }));
+        }
+
+        // Prevent stacking two faults on exact same station simultaneously
+        const occupied = new Set(stillLive.map((f) => f.stationIndex));
+        for (const nf of newlySpawned) {
+          if (!occupied.has(nf.stationIndex)) {
+            stillLive.push(nf);
+            occupied.add(nf.stationIndex);
+          }
+        }
+        return stillLive;
+      });
+
+      if (elapsed >= config.durationSec && !finishedRef.current) {
+        finishedRef.current = true;
+        setPhase("done");
+        finalizeTrial();
+      }
+    }, 100);
+
+    return () => window.clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, config]);
+
+  function startTrial() {
+    startedAtRef.current = Date.now();
+    spawnedIdsRef.current = new Set();
+    telemetryRef.current = [];
+    finishedRef.current = false;
+    setElapsedSec(0);
+    setActiveFaults([]);
+    setScoreStats({ resolved: 0, errors: 0, missed: 0 });
+    setPhase("active");
+    studioAudio.play("confirm");
+  }
+
+  function handleStationAction(fault: ActiveFault, action: RedlineAction) {
+    if (phase !== "active") return;
+    const now = Date.now();
+    const reactionMs = Math.max(80, now - fault.spawnedAtMs);
+    const isCorrect = action === fault.requiredAction;
+    const elapsed = (now - startedAtRef.current) / 1000;
+
+    telemetryRef.current.push({
+      type: "fault_action",
+      ts: now,
+      reactionMs,
+      remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
+      inRedZone: elapsed >= config.redZoneStartSec,
+      correct: isCorrect,
+      meta: {
+        priority: fault.priority,
+        action,
+        expected: fault.requiredAction,
+      },
+    });
+
+    studioAudio.play(isCorrect ? "confirm" : "error");
+    setFeedback({ station: fault.stationIndex, ok: isCorrect });
+    window.setTimeout(() => setFeedback(null), 320);
+
+    setActiveFaults((prev) => prev.filter((item) => item.id !== fault.id));
+    setScoreStats((s) => ({
+      ...s,
+      resolved: s.resolved + (isCorrect ? 1 : 0),
+      errors: s.errors + (isCorrect ? 0 : 1),
+    }));
+  }
+
+  function finalizeTrial() {
+    const summary = analyzeRedlineTelemetry(telemetryRef.current);
+    const weaknesses = buildWeaknessFromRedline(summary, "redline-control");
+
+    const decayPenalty = Math.max(0, summary.accuracyDecay) * 0.45;
+    const panicPenalty = summary.panicMisclicks * 4;
+    const speedBonus = summary.avgReactionMs < 2100 ? 6 : 0;
+
+    const rawScore = Math.max(
+      12,
+      Math.min(
+        98,
+        Math.round(
+          summary.baselineAccuracy * 0.42 +
+            summary.redZoneAccuracy * 0.43 +
+            summary.criticalSavedRate * 0.15 +
+            speedBonus -
+            decayPenalty -
+            panicPenalty
+        )
+      )
+    );
+
+    const adaptabilityContribution = Math.max(
+      18,
+      Math.min(95, Math.round(summary.redZoneAccuracy - summary.panicMisclicks * 3))
+    );
+
+    const result: TrialResult = {
+      trialId: "redline-control",
+      mode,
+      seed,
+      startedAt: startedAtRef.current,
+      completedAt: Date.now(),
+      primaryDomain: "pressure",
+      rawScore,
+      subMetrics: {
+        baselineAccuracy: summary.baselineAccuracy,
+        redZoneAccuracy: summary.redZoneAccuracy,
+        accuracyDecay: summary.accuracyDecay,
+        avgReactionMs: summary.avgReactionMs,
+        panicMisclicks: summary.panicMisclicks,
+      },
+      domainContributions: {
+        pressure: rawScore,
+        adaptability: adaptabilityContribution,
+      },
+      telemetry: telemetryRef.current,
+      weaknessSignals: weaknesses,
+      memoryEvents: [
+        {
+          trialId: "redline-control",
+          summary:
+            rawScore >= 75
+              ? `Kept steady control during Redline Control (${summary.redZoneAccuracy}% red-zone accuracy).`
+              : `Struggled during the final countdown of Redline Control (${summary.redZoneAccuracy}% red-zone accuracy).`,
+          sentiment: rawScore >= 75 ? "positive" : "negative",
+        },
+      ],
+      castTrustDeltas: rawScore >= 72 ? { kira: 5, toby: 4 } : { kira: -5, devon: -3 },
+      castThreatDeltas: rawScore >= 78 ? { devon: 6, kira: 4 } : {},
+      highlights: [
+        summary.accuracyDecay <= 6
+          ? `Held ${summary.redZoneAccuracy}% accuracy inside the crimson countdown with virtually zero stress decay.`
+          : `Baseline accuracy was ${summary.baselineAccuracy}%, shifting to ${summary.redZoneAccuracy}% during the final 18-second surge.`,
+      ],
+      aiSource: "procedural",
+    };
+
+    onComplete(result);
+  }
+
+  return (
+    <TrialShell
+      title="Redline Control"
+      subtitle="Clear studio faults using this run's randomized protocol key while ignoring false sensor ghosts."
+      stepLabel={mode === "gauntlet" ? "Trial 1 of 6" : "Arena drill"}
+      timeRemainingSec={phase === "active" ? timeRemainingSec : config.durationSec}
+      inRedZone={inRedZone}
+      progressLabel={
+        phase === "active"
+          ? `${scoreStats.resolved} cleared · ${scoreStats.errors + scoreStats.missed} faults lost`
+          : "60s live run"
+      }
+    >
+      {phase === "briefing" ? (
+        <div className="space-y-6">
+          <p className="max-w-2xl text-base text-ink-muted">
+            Every run randomizes which fix clears each fault so muscle memory cannot carry you.
+            Memorize or reference the protocol strip below, prioritize Critical alerts first, and
+            dismiss Sensor Ghosts instead of firing real fixes at them.
+          </p>
+
+          <div className="grid gap-3 border-y border-hairline py-5 sm:grid-cols-2 lg:grid-cols-4">
+            {config.protocolKey.map((item) => (
+              <div key={item.code} className="rounded-xl bg-panel px-4 py-3.5">
+                <div className="text-sm font-medium text-ink-muted">{item.label}</div>
+                <div className="mt-1 font-display text-lg font-semibold text-brass">
+                  {ACTION_BUTTONS.find((b) => b.id === item.requiredAction)?.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={startTrial}
+            className="inline-flex items-center justify-center rounded-xl bg-brass px-6 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
+          >
+            Start 60-second Redline Control
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {/* Pinned randomized protocol bar */}
+          <div className="grid grid-cols-2 gap-2.5 border-b border-hairline pb-4 sm:grid-cols-4">
+            {config.protocolKey.map((item) => (
+              <div
+                key={item.code}
+                className="flex items-center justify-between rounded-lg bg-panel px-3 py-2 text-sm"
+              >
+                <span className="text-ink-muted">{item.label}</span>
+                <span className="font-semibold text-brass">
+                  {ACTION_BUTTONS.find((b) => b.id === item.requiredAction)?.label}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* 6 Studio Subsystems */}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {config.stations.map((stationName, index) => {
+              const fault = activeFaults.find((f) => f.stationIndex === index);
+              const fb = feedback?.station === index ? feedback : null;
+              const isCritical = fault?.priority === "critical";
+              const isNoise = fault?.priority === "noise";
+
+              return (
+                <div
+                  key={stationName}
+                  className={`flex min-h-[196px] flex-col justify-between rounded-xl border p-4 transition-colors duration-150 ${
+                    fb
+                      ? fb.ok
+                        ? "border-verified bg-verified-dim"
+                        : "border-redzone bg-redzone-dim"
+                      : isCritical
+                        ? "border-redzone bg-panel"
+                        : fault
+                          ? "border-brass/70 bg-panel"
+                          : "border-hairline bg-panel/60"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="font-display text-base font-semibold text-ink">
+                      {stationName}
+                    </div>
+                    {fault ? (
+                      <span
+                        className={`text-sm font-semibold ${
+                          isCritical
+                            ? "text-redzone"
+                            : isNoise
+                              ? "text-ink-muted"
+                              : "text-brass"
+                        }`}
+                      >
+                        {isCritical ? "Critical" : isNoise ? "Unverified" : "Active"}
+                      </span>
+                    ) : (
+                      <ShieldCheck className="h-4 w-4 text-verified/80" />
+                    )}
+                  </div>
+
+                  {fault ? (
+                    <div className="mt-3 space-y-3">
+                      <div className="flex items-center gap-2 text-base font-medium text-ink">
+                        <AlertTriangle
+                          className={`h-4 w-4 shrink-0 ${
+                            isCritical ? "text-redzone" : "text-brass"
+                          }`}
+                        />
+                        <span>{fault.faultLabel}</span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        {ACTION_BUTTONS.map((btn) => (
+                          <button
+                            key={btn.id}
+                            type="button"
+                            onClick={() => handleStationAction(fault, btn.id)}
+                            className="rounded-lg border border-hairline-strong bg-studio px-2.5 py-2 text-sm font-medium text-ink transition-colors duration-150 hover:border-brass hover:text-brass"
+                          >
+                            {btn.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="py-6 text-sm text-ink-muted">Nominal telemetry</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </TrialShell>
+  );
+}

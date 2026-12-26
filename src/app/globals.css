@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  --color-obsidian: #09090b;
+  --color-studio: #111318;
+  --color-panel: #171a21;
+  --color-panel-hover: #1e222b;
+  --color-hairline: rgba(255, 255, 255, 0.09);
+  --color-hairline-strong: rgba(255, 255, 255, 0.16);
+  --color-ink: #f4f4f5;
+  --color-ink-muted: #a1a1aa;
+  --color-brass: #d9a441;
+  --color-brass-bright: #e7b95e;
+  --color-brass-dim: rgba(217, 164, 65, 0.14);
+  --color-redzone: #dc2626;
+  --color-redzone-dim: rgba(220, 38, 38, 0.16);
+  --color-verified: #10b981;
+  --color-verified-dim: rgba(16, 185, 129, 0.14);
+
+  --font-display: var(--font-space-grotesk), "Space Grotesk", system-ui, sans-serif;
+  --font-sans: var(--font-inter), "Inter", system-ui, sans-serif;
+
+  --text-heading: 1.5rem;
+  --text-body: 1rem;
+  --text-sm: 0.875rem;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: var(--color-obsidian);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.55;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Controlled studio glow backdrop for the opening stage */
+.studio-stage-bg {
+  background:
+    radial-gradient(68% 52% at 50% 0%, rgba(217, 164, 65, 0.15) 0%, rgba(217, 164, 65, 0.03) 48%, transparent 78%),
+    linear-gradient(180deg, #0d0e13 0%, #09090b 65%);
+}
+
+.redzone-ambient {
+  box-shadow: inset 0 0 80px rgba(220, 38, 38, 0.22);
+}
+
+/* Custom range input styling in obsidian & brass */
+input[type="range"].brass-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+}
+
+input[type="range"].brass-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--color-brass);
+  border: 2px solid var(--color-obsidian);
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+input[type="range"].brass-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  background: var(--color-brass-bright);
+}
+
+input[type="range"].brass-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--color-brass);
+  border: 2px solid var(--color-obsidian);
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
