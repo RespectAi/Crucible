@@ -10,10 +10,16 @@ import {
   selectArchetype,
 } from "../scoring";
 import {
+  analyzeDecisionHesitation,
   analyzeHiddenRuleTelemetry,
+  analyzePostErrorTilt,
   analyzeRedlineTelemetry,
+  analyzeTypingFluency,
+  buildWeaknessFromFluency,
+  buildWeaknessFromHesitation,
   buildWeaknessFromHiddenRule,
   buildWeaknessFromRedline,
+  buildWeaknessFromTilt,
 } from "../telemetry";
 import type { SelfCalibration, TelemetryEvent, TrialResult } from "../types";
 
@@ -377,5 +383,46 @@ describe("telemetry analysis, weakness detection, and dossier scoring", () => {
     expect(proDossier.arenaScores.creativity).toBe(84);
     expect(proDossier.arenaScores.deception).toBe(88);
     expect(compareToBenchmark("deception", 88).percentile).toBeGreaterThanOrEqual(95);
+  });
+
+  it("analyzes stealth micro-telemetry: post-error tilt, decision hesitation, and typing fluency", () => {
+    const tiltEvents: TelemetryEvent[] = [
+      { type: "fault_action", ts: 1, reactionMs: 1100, correct: true },
+      { type: "fault_action", ts: 2, reactionMs: 1150, correct: true },
+      { type: "fault_action", ts: 3, reactionMs: 1200, correct: false },
+      { type: "fault_action", ts: 4, reactionMs: 1650, correct: false },
+      { type: "fault_action", ts: 5, reactionMs: 1700, correct: false },
+      { type: "fault_action", ts: 6, reactionMs: 1600, correct: false },
+    ];
+    const tilt = analyzePostErrorTilt(tiltEvents, ["fault_action"]);
+    expect(tilt.tilted).toBe(true);
+    expect(buildWeaknessFromTilt(tilt, "pressure", "redline-control")).toHaveLength(1);
+
+    const churnEvents: TelemetryEvent[] = [
+      ...Array.from({ length: 8 }, (_, i) => ({ type: "slot_edit", ts: i })),
+      { type: "cipher_probe", ts: 20, correct: false },
+      { type: "cipher_probe", ts: 30, correct: false },
+    ];
+    const hesitation = analyzeDecisionHesitation(churnEvents);
+    expect(hesitation.highHesitation).toBe(true);
+    expect(buildWeaknessFromHesitation(hesitation, "logic", "cipher-vault", 55)).toHaveLength(1);
+    // High accuracy should never be penalized for thoughtful editing
+    expect(buildWeaknessFromHesitation(hesitation, "logic", "cipher-vault", 88)).toHaveLength(0);
+
+    const verboseEvents: TelemetryEvent[] = [
+      {
+        type: "double_agent_turn",
+        ts: 1,
+        meta: { wordCount: 62, backspaceCount: 95, charsTyped: 240, hesitationMs: 4200 },
+      },
+      {
+        type: "double_agent_turn",
+        ts: 2,
+        meta: { wordCount: 54, backspaceCount: 80, charsTyped: 220, hesitationMs: 3900 },
+      },
+    ];
+    const fluency = analyzeTypingFluency(verboseEvents);
+    expect(fluency.overexplaining).toBe(true);
+    expect(buildWeaknessFromFluency(fluency, "deception", "double-agent", 58)).toHaveLength(1);
   });
 });

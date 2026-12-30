@@ -106,7 +106,10 @@ export type WeaknessFlagId =
   | "impatience_crack"
   | "detail_miss"
   | "cover_blown"
-  | "weak_misdirection";
+  | "weak_misdirection"
+  | "post_error_tilt"
+  | "decision_hesitation"
+  | "defensive_overexplaining";
 
 export interface WeaknessSignal {
   id: WeaknessFlagId;
@@ -306,4 +309,58 @@ export interface TrialDefinition {
   usesAI: boolean;
   paradigm: string;
   briefing: string;
+}
+
+export type ConfidenceTier = "uncalibrated" | "snapshot" | "emerging" | "verified";
+
+export interface DomainLongitudinalStat {
+  domain: SkillDomain;
+  label: string;
+  weightedMean: number;
+  latestScore: number;
+  firstScore: number;
+  bestScore: number;
+  trendDelta: number;
+  stdDev: number;
+  sampleCount: number;
+  stabilityLabel: "Single run" | "Rock-solid" | "Consistent" | "Variable";
+}
+
+export interface RealLifePrediction {
+  scenario: string;
+  likelihoodLabel: string;
+  prediction: string;
+  confidence: "Preliminary" | "Emerging" | "High confidence";
+  backingMetric: string;
+  primaryDomain: SkillDomain;
+}
+
+export interface RecurringWeakness {
+  id: WeaknessFlagId;
+  title: string;
+  domain: SkillDomain;
+  occurrences: number;
+  totalRelevantRuns: number;
+  latestEvidence: string;
+}
+
+export interface LongitudinalProfile {
+  totalGauntletRuns: number;
+  totalArenaDrills: number;
+  totalEvaluations: number;
+  confidenceTier: ConfidenceTier;
+  confidenceTitle: string;
+  confidenceNote: string;
+  consistencyIndex: number;
+  meanCoreScores: Record<CoreSkillDomain, number>;
+  coreStats: DomainLongitudinalStat[];
+  arenaStats: DomainLongitudinalStat[];
+  recurringWeaknesses: RecurringWeakness[];
+  realLifePredictions: RealLifePrediction[];
+  growthSummary: {
+    hasComparison: boolean;
+    calibrationDelta: number;
+    strongestGain: { domain: CoreSkillDomain; label: string; delta: number } | null;
+    biggestDip: { domain: CoreSkillDomain; label: string; delta: number } | null;
+  };
 }

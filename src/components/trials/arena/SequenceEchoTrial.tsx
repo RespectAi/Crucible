@@ -1,7 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  computeDifficultyAdjustedAccuracy,
+  createAdaptiveState,
+  stepAdaptiveDifficulty,
+} from "@/lib/adaptive";
 import { studioAudio } from "@/lib/audio";
+import { createRng } from "@/lib/rng";
 import { generateSequenceEcho } from "@/lib/trials/generators";
 import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
@@ -17,13 +23,32 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
   const [userInput, setUserInput] = useState<number[]>([]);
   const [distractorOkCount, setDistractorOkCount] = useState(0);
   const [roundScores, setRoundScores] = useState<number[]>([]);
+  const [effectiveSequence, setEffectiveSequence] = useState<number[]>([]);
   const [banner, setBanner] = useState("");
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const startedAtRef = useRef(0);
+  const adaptiveRef = useRef(createAdaptiveState(1.0));
+  const extRngRef = useRef(createRng(`${seed}-memory-ext`));
+  const roundRecordsRef = useRef<Array<{ accuracy: number; difficultyTier: number }>>([]);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
 
   const currentRound = rounds[roundIdx];
+  const activeSeq =
+    effectiveSequence.length > 0 ? effectiveSequence : (currentRound?.sequence ?? []);
+
+  function buildRoundSequence(idx: number): number[] {
+    const base = rounds[idx]?.sequence ?? [];
+    if (idx >= 3 && adaptiveRef.current.tier >= 1.25) {
+      const rng = extRngRef.current;
+      let extra = rng.int(0, 8);
+      if (base.length > 0 && extra === base[base.length - 1]) {
+        extra = (extra + rng.int(1, 7)) % 9;
+      }
+      return [...base, extra];
+    }
+    return base;
+  }
 
   // Auto-center the full 3x3 tile board smoothly before flashing begins so the player never scrolls mid-beep
   useEffect(() => {
@@ -40,11 +65,13 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     const timers: number[] = [];
 
     // Give a clean 950ms lead-in so auto-centering settles completely before tile #1 lights up & beeps
+    const seq = activeSeq;
+    const tier = adaptiveRef.current.tier;
     const initialDelayMs = 950;
-    const stepIntervalMs = 680;
-    const flashDurationMs = 430;
+    const stepIntervalMs = Math.max(430, Math.min(740, Math.round(680 / Math.pow(tier, 0.55))));
+    const flashDurationMs = Math.max(280, Math.min(470, Math.round(430 / Math.pow(tier, 0.5))));
 
-    currentRound.sequence.forEach((cell, stepIdx) => {
+    seq.forEach((cell, stepIdx) => {
       const startAt = initialDelayMs + stepIdx * stepIntervalMs;
       const t1 = window.setTimeout(() => {
         if (cancelled) return;
@@ -65,22 +92,26 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
         setActiveCell(null);
         setPhase("distractor");
       }
-    }, initialDelayMs + currentRound.sequence.length * stepIntervalMs + 220);
+    }, initialDelayMs + seq.length * stepIntervalMs + 220);
     timers.push(endTimer);
 
     return () => {
       cancelled = true;
       timers.forEach((t) => window.clearTimeout(t));
     };
-  }, [phase, currentRound]);
+  }, [phase, currentRound, activeSeq]);
 
   function startTrial() {
     startedAtRef.current = Date.now();
+    adaptiveRef.current = createAdaptiveState(1.0);
+    extRngRef.current = createRng(`${seed}-memory-ext`);
+    roundRecordsRef.current = [];
     telemetryRef.current = [];
     setRoundIdx(0);
     setRoundScores([]);
     setDistractorOkCount(0);
     setUserInput([]);
+    setEffectiveSequence(rounds[0]?.sequence ?? []);
     setBanner("Focus on the centered grid. Sequence begins in a moment...");
     setPhase("watch");
   }
@@ -95,11 +126,11 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       type: "memory_distractor",
       ts: Date.now(),
       correct: ok,
-      meta: { round: currentRound.roundNumber },
+      meta: { round: currentRound.roundNumber, difficultyTier: adaptiveRef.current.tier },
     });
 
     setUserInput([]);
-    setBanner(`Now reproduce the ${currentRound.sequence.length}-step sequence in exact order.`);
+    setBanner(`Now reproduce the ${activeSeq.length}-step sequence in exact order.`);
     setPhase("recall");
   }
 
@@ -109,13 +140,14 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     setUserInput(nextInput);
     studioAudio.play("tick");
 
-    if (nextInput.length === currentRound.sequence.length) {
+    if (nextInput.length === activeSeq.length) {
       let exactMatches = 0;
-      for (let i = 0; i < currentRound.sequence.length; i += 1) {
-        if (nextInput[i] === currentRound.sequence[i]) exactMatches += 1;
+      for (let i = 0; i < activeSeq.length; i += 1) {
+        if (nextInput[i] === activeSeq[i]) exactMatches += 1;
       }
-      const accuracy = Math.round((exactMatches / currentRound.sequence.length) * 100);
-      const perfect = exactMatches === currentRound.sequence.length;
+      const accuracy = Math.round((exactMatches / activeSeq.length) * 100);
+      const perfect = exactMatches === activeSeq.length;
+      const tierSnapshot = adaptiveRef.current.tier;
       studioAudio.play(perfect ? "confirm" : "error");
 
       telemetryRef.current.push({
@@ -124,9 +156,17 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
         correct: perfect,
         meta: {
           round: currentRound.roundNumber,
-          length: currentRound.sequence.length,
+          length: activeSeq.length,
           accuracy,
+          difficultyTier: tierSnapshot,
         },
+      });
+
+      roundRecordsRef.current.push({ accuracy, difficultyTier: tierSnapshot });
+      adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+        correct: perfect,
+        reactionMs: perfect ? 1100 : undefined,
+        fastThresholdMs: 1500,
       });
 
       const updatedScores = [...roundScores, accuracy];
@@ -135,12 +175,14 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       if (roundIdx + 1 >= rounds.length) {
         finalize(updatedScores);
       } else {
-        setRoundIdx((i) => i + 1);
+        const nextIdx = roundIdx + 1;
+        setRoundIdx(nextIdx);
+        setEffectiveSequence(buildRoundSequence(nextIdx));
         setUserInput([]);
         setBanner(
           perfect
             ? "Exact sequence recalled. Stepping up sequence length..."
-            : `Matched ${exactMatches}/${currentRound.sequence.length}. Watch the next sequence...`
+            : `Matched ${exactMatches}/${activeSeq.length}. Watch the next sequence...`
         );
         setPhase("watch");
       }
@@ -151,9 +193,22 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     setPhase("done");
     const avgRecall = Math.round(allScores.reduce((s, v) => s + v, 0) / allScores.length);
     const distractorRate = Math.round((distractorOkCount / rounds.length) * 100);
+    const irtItems = roundRecordsRef.current.flatMap((rec) => {
+      const hits = Math.round(rec.accuracy / 20);
+      const total = 5;
+      return Array.from({ length: total }, (_, idx) => ({
+        correct: idx < hits,
+        difficultyTier: rec.difficultyTier,
+      }));
+    });
+    const irt = computeDifficultyAdjustedAccuracy(irtItems, avgRecall);
+    const recallComponent =
+      adaptiveRef.current.peakTier > 1.05
+        ? Math.max(avgRecall, irt.difficultyAdjustedScore)
+        : avgRecall;
     const rawScore = Math.max(
       14,
-      Math.min(98, Math.round(avgRecall * 0.8 + distractorRate * 0.2))
+      Math.min(98, Math.round(recallComponent * 0.8 + distractorRate * 0.2))
     );
 
     const lateAvg = Math.round((allScores[3] + allScores[4]) / 2);
@@ -164,7 +219,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
         domain: "memory",
         title: "Working-memory drop under interference",
         severity: lateAvg < 40 ? "high" : "moderate",
-        evidence: `Recall accuracy fell to ${lateAvg}% on 6 and 7 step sequences after mental-math interference.`,
+        evidence: `Recall accuracy fell to ${lateAvg}% on late-round sequences after mental-math interference.`,
         trialId: "sequence-echo",
       });
     }
@@ -181,6 +236,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
         avgRecall,
         distractorRate,
         lateSequenceRecall: lateAvg,
+        peakDifficultyTier: adaptiveRef.current.peakTier,
       },
       domainContributions: {
         memory: rawScore,
@@ -190,7 +246,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       weaknessSignals: weaknesses,
       memoryEvents: [],
       highlights: [
-        `Averaged ${avgRecall}% recall across 3 to 7 step sequences with ${distractorRate}% interference accuracy.`,
+        `Averaged ${avgRecall}% recall across escalating interference sequences with ${distractorRate}% distractor accuracy.`,
       ],
       aiSource: "procedural",
     };
@@ -205,7 +261,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       progressLabel={
         phase === "briefing"
           ? "5 escalating rounds"
-          : `Round ${roundIdx + 1} of ${rounds.length} (${currentRound?.sequence.length ?? 0} steps)`
+          : `Round ${roundIdx + 1} of ${rounds.length} (${activeSeq.length} steps)`
       }
     >
       {phase === "briefing" ? (
@@ -276,7 +332,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
               </div>
               {phase === "recall" && currentRound ? (
                 <div className="mt-3 text-center text-sm text-ink-muted tabular-nums">
-                  {userInput.length} / {currentRound.sequence.length} steps entered
+                  {userInput.length} / {activeSeq.length} steps entered
                 </div>
               ) : null}
             </div>

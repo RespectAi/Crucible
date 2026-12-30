@@ -1,7 +1,18 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  computeDifficultyAdjustedAccuracy,
+  createAdaptiveState,
+  stepAdaptiveDifficulty,
+} from "@/lib/adaptive";
 import { studioAudio } from "@/lib/audio";
+import {
+  analyzeDecisionHesitation,
+  analyzePostErrorTilt,
+  buildWeaknessFromHesitation,
+  buildWeaknessFromTilt,
+} from "@/lib/telemetry";
 import { generateAlibiCases, type AlibiField } from "@/lib/trials/generators";
 import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
@@ -16,6 +27,10 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
 
   const startedAtRef = useRef(0);
   const caseStartedAtRef = useRef(0);
+  const caseTimeLimitRef = useRef(18);
+  const adaptiveRef = useRef(createAdaptiveState(1.0));
+  const toggleRevisionsRef = useRef(0);
+  const caseRecordsRef = useRef<Array<{ correct: boolean; difficultyTier: number }>>([]);
   const statsRef = useRef({ truePos: 0, falsePos: 0, missed: 0, totalContradictions: 0 });
   const telemetryRef = useRef<TelemetryEvent[]>([]);
 
@@ -26,7 +41,7 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     const timer = window.setInterval(() => {
       const left = Math.max(
         0,
-        currentCase.timeLimitSec - (Date.now() - caseStartedAtRef.current) / 1000
+        caseTimeLimitRef.current - (Date.now() - caseStartedAtRef.current) / 1000
       );
       setRemainingSec(left);
       if (left <= 0) {
@@ -40,8 +55,12 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
   function startTrial() {
     startedAtRef.current = Date.now();
     caseStartedAtRef.current = Date.now();
+    adaptiveRef.current = createAdaptiveState(1.0);
+    toggleRevisionsRef.current = 0;
+    caseRecordsRef.current = [];
     telemetryRef.current = [];
     statsRef.current = { truePos: 0, falsePos: 0, missed: 0, totalContradictions: 0 };
+    caseTimeLimitRef.current = cases[0].timeLimitSec;
     setCaseIdx(0);
     setFlaggedKeys(new Set());
     setRemainingSec(cases[0].timeLimitSec);
@@ -52,8 +71,18 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
   function toggleField(key: AlibiField["key"]) {
     setFlaggedKeys((prev) => {
       const copy = new Set(prev);
-      if (copy.has(key)) copy.delete(key);
-      else copy.add(key);
+      if (copy.has(key)) {
+        copy.delete(key);
+        toggleRevisionsRef.current += 1;
+        if (toggleRevisionsRef.current <= 50) {
+          telemetryRef.current.push({
+            type: "field_toggle",
+            ts: Date.now(),
+          });
+        }
+      } else {
+        copy.add(key);
+      }
       return copy;
     });
     studioAudio.play("tick");
@@ -83,24 +112,44 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     statsRef.current.totalContradictions += actualCount;
 
     const perfect = missed === 0 && fp === 0;
+    const reactionMs = Date.now() - caseStartedAtRef.current;
+    const tierSnapshot = adaptiveRef.current.tier;
     studioAudio.play(perfect ? "confirm" : "error");
 
     telemetryRef.current.push({
       type: "alibi_audit",
       ts: Date.now(),
-      reactionMs: Date.now() - caseStartedAtRef.current,
+      reactionMs,
       correct: perfect,
-      meta: { caseNumber: currentCase.caseNumber, tp, fp, missed },
+      meta: {
+        caseNumber: currentCase.caseNumber,
+        tp,
+        fp,
+        missed,
+        difficultyTier: tierSnapshot,
+      },
+    });
+
+    caseRecordsRef.current.push({ correct: perfect, difficultyTier: tierSnapshot });
+    adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+      correct: perfect,
+      reactionMs,
+      fastThresholdMs: 9500,
     });
 
     if (caseIdx + 1 >= cases.length) {
       finalize();
     } else {
       const nextIdx = caseIdx + 1;
+      const nextLimit = Math.max(
+        12,
+        Math.min(20, Math.round(cases[nextIdx].timeLimitSec / Math.pow(adaptiveRef.current.tier, 0.45)))
+      );
+      caseTimeLimitRef.current = nextLimit;
       setCaseIdx(nextIdx);
       setFlaggedKeys(new Set());
       caseStartedAtRef.current = Date.now();
-      setRemainingSec(cases[nextIdx].timeLimitSec);
+      setRemainingSec(nextLimit);
     }
   }
 
@@ -110,11 +159,16 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     const recall = totalContradictions > 0 ? Math.round((truePos / totalContradictions) * 100) : 0;
     const precision =
       truePos + falsePos > 0 ? Math.round((truePos / (truePos + falsePos)) * 100) : 0;
-    const rawScore = Math.max(
-      12,
-      Math.min(98, Math.round(recall * 0.62 + precision * 0.38 - falsePos * 3))
-    );
+    const baseScore = Math.round(recall * 0.62 + precision * 0.38 - falsePos * 3);
+    const irt = computeDifficultyAdjustedAccuracy(caseRecordsRef.current, baseScore);
+    const blended =
+      adaptiveRef.current.peakTier > 1.05
+        ? Math.max(baseScore, Math.round(baseScore * 0.65 + irt.difficultyAdjustedScore * 0.35))
+        : baseScore;
+    const rawScore = Math.max(12, Math.min(98, blended));
 
+    const hesitation = analyzeDecisionHesitation(telemetryRef.current);
+    const tilt = analyzePostErrorTilt(telemetryRef.current, ["alibi_audit"]);
     const weaknesses: WeaknessSignal[] = [];
     if (missed >= 2 || falsePos >= 3) {
       weaknesses.push({
@@ -126,6 +180,10 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
         trialId: "alibi-room",
       });
     }
+    weaknesses.push(
+      ...buildWeaknessFromHesitation(hesitation, "observation", "alibi-room", rawScore),
+      ...buildWeaknessFromTilt(tilt, "observation", "alibi-room")
+    );
 
     const result: TrialResult = {
       trialId: "alibi-room",
@@ -135,7 +193,13 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       completedAt: Date.now(),
       primaryDomain: "observation",
       rawScore,
-      subMetrics: { recall, precision, missed, falsePos },
+      subMetrics: {
+        recall,
+        precision,
+        missed,
+        falsePos,
+        peakDifficultyTier: adaptiveRef.current.peakTier,
+      },
       domainContributions: {
         observation: rawScore,
         logic: Math.max(25, Math.min(95, precision)),

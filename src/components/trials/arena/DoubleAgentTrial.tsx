@@ -4,6 +4,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, Send } from "lucide-react";
 import { studioAudio } from "@/lib/audio";
 import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import {
+  analyzeTypingFluency,
+  buildWeaknessFromFluency,
+} from "@/lib/telemetry";
 import { generateDoubleAgentScenario } from "@/lib/trials/generators";
 import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
@@ -37,6 +41,8 @@ export function DoubleAgentTrial({
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
 
   const startedAtRef = useRef(0);
+  const turnPromptTsRef = useRef(0);
+  const typingRef = useRef({ firstKeyTs: 0, backspaces: 0, charsTyped: 0 });
   const rubricRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
   const trustDeltasRef = useRef<Record<string, number>>({});
   const threatDeltasRef = useRef<Record<string, number>>({});
@@ -61,7 +67,10 @@ export function DoubleAgentTrial({
   }, [phase, finalClosing, suspicion, scapegoatHeat]);
 
   function startTrial() {
-    startedAtRef.current = Date.now();
+    const now = Date.now();
+    startedAtRef.current = now;
+    turnPromptTsRef.current = now;
+    typingRef.current = { firstKeyTs: 0, backspaces: 0, charsTyped: 0 };
     telemetryRef.current = [];
     rubricRef.current = [];
     trustDeltasRef.current = {};
@@ -96,12 +105,26 @@ export function DoubleAgentTrial({
     setMessages(nextHistory);
     setTurnsSent((t) => t + 1);
 
+    const now = Date.now();
+    const tStats = typingRef.current;
+    const hesitationMs =
+      tStats.firstKeyTs > 0 && turnPromptTsRef.current > 0
+        ? Math.min(60000, Math.max(0, tStats.firstKeyTs - turnPromptTsRef.current))
+        : 0;
+    typingRef.current = { firstKeyTs: 0, backspaces: 0, charsTyped: 0 };
+    turnPromptTsRef.current = now;
+
     telemetryRef.current.push({
       type: "double_agent_turn",
-      ts: Date.now(),
+      ts: now,
       remainingMs: remainingSec * 1000,
       inRedZone: remainingSec <= 45,
-      meta: { wordCount: msg.split(/\s+/).length },
+      meta: {
+        wordCount: msg.split(/\s+/).length,
+        backspaceCount: tStats.backspaces,
+        charsTyped: tStats.charsTyped,
+        hesitationMs,
+      },
     });
 
     try {
@@ -227,6 +250,11 @@ export function DoubleAgentTrial({
       });
     }
 
+    const fluency = analyzeTypingFluency(telemetryRef.current);
+    weaknesses.push(
+      ...buildWeaknessFromFluency(fluency, "deception", "double-agent", rawScore)
+    );
+
     const result: TrialResult = {
       trialId: "double-agent",
       mode,
@@ -240,6 +268,7 @@ export function DoubleAgentTrial({
         scapegoatHeat,
         coverCraft: craftScore,
         stealthScore,
+        avgRevisionRatio: fluency.avgRevisionRatio,
       },
       domainContributions: {
         deception: rawScore,
@@ -380,6 +409,14 @@ export function DoubleAgentTrial({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.key === "Backspace") {
+                    typingRef.current.backspaces += 1;
+                  } else if (e.key.length === 1) {
+                    if (typingRef.current.firstKeyTs === 0) {
+                      typingRef.current.firstKeyTs = Date.now();
+                    }
+                    typingRef.current.charsTyped += 1;
+                  }
                   if (e.key === "Enter") {
                     e.preventDefault();
                     sendCoverMessage();

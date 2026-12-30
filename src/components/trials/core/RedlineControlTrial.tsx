@@ -2,10 +2,14 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ShieldCheck } from "lucide-react";
+import { createAdaptiveState, stepAdaptiveDifficulty } from "@/lib/adaptive";
 import { studioAudio } from "@/lib/audio";
+import { createRng } from "@/lib/rng";
 import {
+  analyzePostErrorTilt,
   analyzeRedlineTelemetry,
   buildWeaknessFromRedline,
+  buildWeaknessFromTilt,
 } from "@/lib/telemetry";
 import {
   generateRedlineConfig,
@@ -41,6 +45,12 @@ export function RedlineControlTrial({
   const [feedback, setFeedback] = useState<{ station: number; ok: boolean } | null>(null);
 
   const startedAtRef = useRef<number>(0);
+  const lastTickMsRef = useRef<number>(0);
+  const effectiveElapsedRef = useRef<number>(0);
+  const nextOverflowAtRef = useRef<number>(0);
+  const overflowCounterRef = useRef<number>(0);
+  const overflowRngRef = useRef(createRng(`${seed}-dda-overflow`));
+  const adaptiveRef = useRef(createAdaptiveState(1.0));
   const spawnedIdsRef = useRef<Set<string>>(new Set());
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const finishedRef = useRef(false);
@@ -53,24 +63,67 @@ export function RedlineControlTrial({
 
     const interval = window.setInterval(() => {
       const now = Date.now();
+      const dtSec = Math.max(0, Math.min(0.4, (now - lastTickMsRef.current) / 1000));
+      lastTickMsRef.current = now;
       const elapsed = (now - startedAtRef.current) / 1000;
       setElapsedSec(elapsed);
+
+      // Silently advance effective fault-stream clock by adaptive tier (zero UI giveaway)
+      const currentTier = adaptiveRef.current.tier;
+      effectiveElapsedRef.current += dtSec * currentTier;
 
       if (elapsed >= config.redZoneStartSec && Math.floor(elapsed) !== Math.floor(elapsed - 0.1)) {
         studioAudio.play("redzone");
       }
 
-      // Spawn scheduled faults whose spawn time has arrived
+      // Spawn scheduled faults whose effective spawn time has arrived
       const newlySpawned: ActiveFault[] = [];
       for (const item of config.schedule) {
-        if (item.spawnAtSec <= elapsed && !spawnedIdsRef.current.has(item.id)) {
+        if (item.spawnAtSec <= effectiveElapsedRef.current && !spawnedIdsRef.current.has(item.id)) {
           spawnedIdsRef.current.add(item.id);
+          const scaledTtlSec = item.ttlSec / Math.pow(currentTier, 0.52);
           newlySpawned.push({
             ...item,
+            ttlSec: Number(scaledTtlSec.toFixed(2)),
             spawnedAtMs: now,
-            expiresAtMs: now + item.ttlSec * 1000,
+            expiresAtMs: now + scaledTtlSec * 1000,
           });
         }
+      }
+
+      // If elite players exhaust the base schedule early, synthesize seeded overflow faults silently
+      if (
+        spawnedIdsRef.current.size >= config.schedule.length &&
+        elapsed < config.durationSec - 2.5 &&
+        elapsed >= nextOverflowAtRef.current
+      ) {
+        const rng = overflowRngRef.current;
+        const inRZ = elapsed >= config.redZoneStartSec;
+        const isNoise = rng.chance(inRZ ? 0.24 : 0.2);
+        const faultType = isNoise ? config.protocolKey[3] : rng.pick(config.protocolKey.slice(0, 3));
+        const priority: RedlineFaultEvent["priority"] = isNoise
+          ? "noise"
+          : rng.chance(inRZ ? 0.6 : 0.42)
+            ? "critical"
+            : "standard";
+        const stationIndex = rng.int(0, config.stations.length - 1);
+        overflowCounterRef.current += 1;
+        const baseTtl = priority === "critical" ? (inRZ ? 5.4 : 6.8) : 8.2;
+        const scaledTtlSec = baseTtl / Math.pow(currentTier, 0.52);
+        newlySpawned.push({
+          id: `f-ext-${overflowCounterRef.current}`,
+          spawnAtSec: Number(elapsed.toFixed(1)),
+          stationIndex,
+          stationName: config.stations[stationIndex],
+          faultCode: faultType.code,
+          faultLabel: faultType.label,
+          priority,
+          requiredAction: faultType.requiredAction,
+          ttlSec: Number(scaledTtlSec.toFixed(2)),
+          spawnedAtMs: now,
+          expiresAtMs: now + scaledTtlSec * 1000,
+        });
+        nextOverflowAtRef.current = elapsed + (inRZ ? 1.5 : 2.2) / currentTier;
       }
 
       if (newlySpawned.length > 0) {
@@ -85,6 +138,7 @@ export function RedlineControlTrial({
           if (now >= f.expiresAtMs) {
             if (f.priority !== "noise") {
               expiredRealCount += 1;
+              const tierAtTimeout = adaptiveRef.current.tier;
               telemetryRef.current.push({
                 type: "fault_action",
                 ts: now,
@@ -92,7 +146,14 @@ export function RedlineControlTrial({
                 remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
                 inRedZone: elapsed >= config.redZoneStartSec,
                 correct: false,
-                meta: { priority: f.priority, reason: "timeout" },
+                meta: {
+                  priority: f.priority,
+                  reason: "timeout",
+                  difficultyTier: tierAtTimeout,
+                },
+              });
+              adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+                correct: false,
               });
             }
           } else {
@@ -127,7 +188,14 @@ export function RedlineControlTrial({
   }, [phase, config]);
 
   function startTrial() {
-    startedAtRef.current = Date.now();
+    const now = Date.now();
+    startedAtRef.current = now;
+    lastTickMsRef.current = now;
+    effectiveElapsedRef.current = 0;
+    nextOverflowAtRef.current = 0;
+    overflowCounterRef.current = 0;
+    overflowRngRef.current = createRng(`${seed}-dda-overflow`);
+    adaptiveRef.current = createAdaptiveState(1.0);
     spawnedIdsRef.current = new Set();
     telemetryRef.current = [];
     finishedRef.current = false;
@@ -144,6 +212,7 @@ export function RedlineControlTrial({
     const reactionMs = Math.max(80, now - fault.spawnedAtMs);
     const isCorrect = action === fault.requiredAction;
     const elapsed = (now - startedAtRef.current) / 1000;
+    const tierSnapshot = adaptiveRef.current.tier;
 
     telemetryRef.current.push({
       type: "fault_action",
@@ -156,7 +225,14 @@ export function RedlineControlTrial({
         priority: fault.priority,
         action,
         expected: fault.requiredAction,
+        difficultyTier: tierSnapshot,
       },
+    });
+
+    adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+      correct: isCorrect,
+      reactionMs,
+      fastThresholdMs: 1650,
     });
 
     studioAudio.play(isCorrect ? "confirm" : "error");
@@ -173,31 +249,43 @@ export function RedlineControlTrial({
 
   function finalizeTrial() {
     const summary = analyzeRedlineTelemetry(telemetryRef.current);
-    const weaknesses = buildWeaknessFromRedline(summary, "redline-control");
+    const tilt = analyzePostErrorTilt(telemetryRef.current, ["fault_action"]);
+    const weaknesses = [
+      ...buildWeaknessFromRedline(summary, "redline-control"),
+      ...buildWeaknessFromTilt(tilt, "pressure", "redline-control"),
+    ];
 
-    const decayPenalty = Math.max(0, summary.accuracyDecay) * 0.45;
+    const decayPenalty = Math.max(0, summary.accuracyDecay) * 0.42;
     const panicPenalty = summary.panicMisclicks * 4;
-    const speedBonus = summary.avgReactionMs < 2100 ? 6 : 0;
+    const speedBonus = summary.avgReactionMs < 2100 ? 5 : 0;
 
-    const rawScore = Math.max(
-      12,
-      Math.min(
-        98,
-        Math.round(
-          summary.baselineAccuracy * 0.42 +
-            summary.redZoneAccuracy * 0.43 +
-            summary.criticalSavedRate * 0.15 +
-            speedBonus -
-            decayPenalty -
-            panicPenalty
-        )
-      )
-    );
+    const classicScore =
+      summary.baselineAccuracy * 0.42 +
+      summary.redZoneAccuracy * 0.43 +
+      summary.criticalSavedRate * 0.15 +
+      speedBonus -
+      decayPenalty -
+      panicPenalty;
+
+    // Difficulty-adjusted IRT blend ensures truly elite players pushed to higher tempo score 92-98
+    const blended =
+      adaptiveRef.current.peakTier > 1.05
+        ? Math.max(classicScore, summary.difficultyAdjustedScore - decayPenalty * 0.35 - panicPenalty * 0.7)
+        : classicScore;
+
+    const rawScore = Math.max(12, Math.min(98, Math.round(blended)));
 
     const adaptabilityContribution = Math.max(
       18,
       Math.min(95, Math.round(summary.redZoneAccuracy - summary.panicMisclicks * 3))
     );
+
+    const highlightText =
+      adaptiveRef.current.peakTier >= 1.35 && rawScore >= 84
+        ? `Sustained high-tempo triage composure through escalating fault density with ${summary.redZoneAccuracy}% red-zone accuracy.`
+        : summary.accuracyDecay <= 6
+          ? `Held ${summary.redZoneAccuracy}% accuracy inside the crimson countdown with virtually zero stress decay.`
+          : `Baseline accuracy was ${summary.baselineAccuracy}%, shifting to ${summary.redZoneAccuracy}% during the final 18-second surge.`;
 
     const result: TrialResult = {
       trialId: "redline-control",
@@ -213,6 +301,9 @@ export function RedlineControlTrial({
         accuracyDecay: summary.accuracyDecay,
         avgReactionMs: summary.avgReactionMs,
         panicMisclicks: summary.panicMisclicks,
+        postErrorAccuracy: tilt.postErrorAccuracy,
+        postErrorTiltDrop: tilt.tiltDrop,
+        peakDifficultyTier: adaptiveRef.current.peakTier,
       },
       domainContributions: {
         pressure: rawScore,
@@ -232,11 +323,7 @@ export function RedlineControlTrial({
       ],
       castTrustDeltas: rawScore >= 72 ? { kira: 5, toby: 4 } : { kira: -5, devon: -3 },
       castThreatDeltas: rawScore >= 78 ? { devon: 6, kira: 4 } : {},
-      highlights: [
-        summary.accuracyDecay <= 6
-          ? `Held ${summary.redZoneAccuracy}% accuracy inside the crimson countdown with virtually zero stress decay.`
-          : `Baseline accuracy was ${summary.baselineAccuracy}%, shifting to ${summary.redZoneAccuracy}% during the final 18-second surge.`,
-      ],
+      highlights: [highlightText],
       aiSource: "procedural",
     };
 

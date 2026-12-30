@@ -66,6 +66,25 @@ export function setSoundPreference(enabled: boolean): ContestantProfile {
   return next;
 }
 
+function compactOlderDossier(run: StrengthDossier, index: number): StrengthDossier {
+  if (index < 5) return run;
+  return {
+    ...run,
+    trialResults: (run.trialResults ?? []).map((tr) => ({
+      ...tr,
+      telemetry: [],
+    })),
+  };
+}
+
+function compactOlderArenaResult(result: TrialResult, index: number): TrialResult {
+  if (index < 10) return result;
+  return {
+    ...result,
+    telemetry: [],
+  };
+}
+
 export function recordGauntletRun(dossier: StrengthDossier): ContestantProfile {
   const profile = loadProfile();
   const bestCoreScores = { ...profile.bestCoreScores };
@@ -81,10 +100,14 @@ export function recordGauntletRun(dossier: StrengthDossier): ContestantProfile {
     }
   }
 
+  const nextRuns = [dossier, ...profile.gauntletRuns]
+    .slice(0, 25)
+    .map((run, idx) => compactOlderDossier(run, idx));
+
   const next: ContestantProfile = {
     ...profile,
     handle: dossier.contestantHandle || profile.handle,
-    gauntletRuns: [dossier, ...profile.gauntletRuns].slice(0, 15),
+    gauntletRuns: nextRuns,
     bestCoreScores,
     bestArenaScores,
   };
@@ -121,9 +144,13 @@ export function recordArenaResult(result: TrialResult): ContestantProfile {
     return run;
   });
 
+  const nextArena = [result, ...profile.arenaHistory]
+    .slice(0, 80)
+    .map((entry, idx) => compactOlderArenaResult(entry, idx));
+
   const next: ContestantProfile = {
     ...profile,
-    arenaHistory: [result, ...profile.arenaHistory].slice(0, 40),
+    arenaHistory: nextArena,
     bestArenaScores,
     bestCoreScores,
     gauntletRuns,

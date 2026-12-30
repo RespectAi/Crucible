@@ -7,10 +7,12 @@ import { StudioHeader } from "@/components/layout/StudioHeader";
 import { PageBackBar } from "@/components/layout/PageBackBar";
 import { ArchetypeCard } from "@/components/dossier/ArchetypeCard";
 import { BehavioralReceipts } from "@/components/dossier/BehavioralReceipts";
+import { LongitudinalProfileCard } from "@/components/dossier/LongitudinalProfileCard";
 import { RadarComparisonChart } from "@/components/dossier/RadarComparisonChart";
 import { ShowFitMatrix } from "@/components/dossier/ShowFitMatrix";
 import { WeaknessPlaybook } from "@/components/dossier/WeaknessPlaybook";
 import { compareToBenchmark } from "@/lib/benchmarks";
+import { computeLongitudinalProfile } from "@/lib/longitudinal";
 import { computeCalibrationHonor } from "@/lib/scoring";
 import { exportProfileJson, importProfileJson, loadProfile } from "@/lib/storage";
 import {
@@ -61,6 +63,7 @@ export default function DossierPage() {
 
   const runs = profile?.gauntletRuns ?? [];
   const activeDossier = runs[selectedRunIdx] ?? null;
+  const longitudinal = profile ? computeLongitudinalProfile(profile) : null;
   const activeHonor = activeDossier
     ? (activeDossier.calibrationHonor ??
       computeCalibrationHonor(activeDossier.coreScores, activeDossier.calibration))
@@ -73,31 +76,36 @@ export default function DossierPage() {
       <main className="mx-auto max-w-6xl space-y-10 px-5 py-10 sm:px-8 sm:py-14">
         <PageBackBar fallbackHref="/" backLabel="Back" showHomeLink />
         {!activeDossier ? (
-          <section className="mx-auto max-w-2xl space-y-6 rounded-2xl border border-hairline bg-studio p-8 sm:p-12">
-            <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
-              Your Performance Dossier is not unlocked yet
-            </h1>
-            <p className="text-base text-ink-muted">
-              Complete a Standard (6-trial) or Pro Season (8-trial) Gauntlet to uncover your
-              dominant archetype, self-belief vs reality radar, forensic behavioral receipts, and
-              targeted weaknesses playbook.
-            </p>
-            <div className="flex flex-wrap items-center gap-4 pt-2">
-              <Link
-                href="/gauntlet"
-                className="inline-flex items-center gap-2 rounded-xl bg-brass px-6 py-3.5 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
-              >
-                <span>Start Season Gauntlet</span>
-                <ArrowRight className="h-4 w-4" />
-              </Link>
-              <Link
-                href="/arena"
-                className="text-sm font-semibold text-ink-muted transition-colors duration-150 hover:text-ink"
-              >
-                Or explore Skill Arena drills
-              </Link>
-            </div>
-          </section>
+          <div className="space-y-8">
+            <section className="mx-auto max-w-2xl space-y-6 rounded-2xl border border-hairline bg-studio p-8 sm:p-12">
+              <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
+                Your Performance Dossier is not unlocked yet
+              </h1>
+              <p className="text-base text-ink-muted">
+                Complete a Standard (6-trial) or Pro Season (8-trial) Gauntlet to uncover your
+                dominant archetype, self-belief vs reality radar, forensic behavioral receipts, and
+                targeted weaknesses playbook.
+              </p>
+              <div className="flex flex-wrap items-center gap-4 pt-2">
+                <Link
+                  href="/gauntlet"
+                  className="inline-flex items-center gap-2 rounded-xl bg-brass px-6 py-3.5 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
+                >
+                  <span>Start Season Gauntlet</span>
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+                <Link
+                  href="/arena"
+                  className="text-sm font-semibold text-ink-muted transition-colors duration-150 hover:text-ink"
+                >
+                  Or explore Skill Arena drills
+                </Link>
+              </div>
+            </section>
+            {longitudinal && longitudinal.totalEvaluations > 0 ? (
+              <LongitudinalProfileCard longitudinal={longitudinal} />
+            ) : null}
+          </div>
         ) : (
           <>
             {/* Run Switcher & Profile Backup Bar */}
@@ -310,6 +318,9 @@ export default function DossierPage() {
                 </div>
               </div>
             </section>
+
+            {/* 2b. Longitudinal Mean Behavior & Real-Life Forecast */}
+            {longitudinal ? <LongitudinalProfileCard longitudinal={longitudinal} /> : null}
 
             {/* 3. Forensic Behavioral Receipts */}
             <BehavioralReceipts receipts={activeDossier.receipts} />

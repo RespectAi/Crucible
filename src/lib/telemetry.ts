@@ -1,4 +1,5 @@
-import type { TelemetryEvent, TrialId, WeaknessSignal } from "./types";
+import { computeDifficultyAdjustedAccuracy } from "./adaptive";
+import type { SkillDomain, TelemetryEvent, TrialId, WeaknessSignal } from "./types";
 
 export interface RedlineTelemetrySummary {
   baselineAccuracy: number;
@@ -8,6 +9,241 @@ export interface RedlineTelemetrySummary {
   panicMisclicks: number;
   resolvedCount: number;
   criticalSavedRate: number;
+  difficultyAdjustedScore: number;
+  peakDifficultyTier: number;
+  postErrorTiltDrop: number;
+  postErrorAccuracy: number;
+}
+
+export interface PostErrorTiltSummary {
+  normalAccuracy: number;
+  postErrorAccuracy: number;
+  tiltDrop: number;
+  postErrorSlowdownMs: number;
+  postErrorSamples: number;
+  tilted: boolean;
+}
+
+export interface HesitationSummary {
+  totalRevisions: number;
+  revisionsPerAction: number;
+  highHesitation: boolean;
+}
+
+export interface TypingFluencySummary {
+  avgWordCount: number;
+  avgRevisionRatio: number;
+  avgHesitationMs: number;
+  overexplaining: boolean;
+}
+
+export function analyzePostErrorTilt(
+  events: TelemetryEvent[],
+  eventTypes: string[]
+): PostErrorTiltSummary {
+  const moves = events.filter(
+    (e) => eventTypes.includes(e.type) && typeof e.correct === "boolean"
+  );
+
+  if (moves.length < 3) {
+    return {
+      normalAccuracy: 75,
+      postErrorAccuracy: 75,
+      tiltDrop: 0,
+      postErrorSlowdownMs: 0,
+      postErrorSamples: 0,
+      tilted: false,
+    };
+  }
+
+  const normal: TelemetryEvent[] = [];
+  const afterError: TelemetryEvent[] = [];
+
+  for (let i = 1; i < moves.length; i += 1) {
+    const prevFailed = moves[i - 1].correct === false;
+    const prevTwoFailed =
+      i >= 2 && moves[i - 2].correct === false && moves[i - 1].correct === false;
+    if (prevFailed || prevTwoFailed) {
+      afterError.push(moves[i]);
+    } else {
+      normal.push(moves[i]);
+    }
+  }
+
+  const normalAccuracy =
+    normal.length > 0
+      ? Math.round((normal.filter((e) => e.correct).length / normal.length) * 100)
+      : 75;
+  const postErrorAccuracy =
+    afterError.length > 0
+      ? Math.round((afterError.filter((e) => e.correct).length / afterError.length) * 100)
+      : normalAccuracy;
+
+  const avgMs = (list: TelemetryEvent[]): number => {
+    const vals = list
+      .map((e) => e.reactionMs)
+      .filter((v): v is number => typeof v === "number" && v > 0);
+    if (vals.length === 0) return 0;
+    return vals.reduce((sum, n) => sum + n, 0) / vals.length;
+  };
+
+  const normalMs = avgMs(normal);
+  const afterMs = avgMs(afterError);
+  const postErrorSlowdownMs =
+    normalMs > 0 && afterMs > 0 ? Math.round(afterMs - normalMs) : 0;
+
+  const tiltDrop = Math.round(normalAccuracy - postErrorAccuracy);
+  const tilted = afterError.length >= 3 && (tiltDrop >= 20 || postErrorAccuracy < 48);
+
+  return {
+    normalAccuracy,
+    postErrorAccuracy,
+    tiltDrop,
+    postErrorSlowdownMs,
+    postErrorSamples: afterError.length,
+    tilted,
+  };
+}
+
+export function buildWeaknessFromTilt(
+  summary: PostErrorTiltSummary,
+  domain: SkillDomain,
+  trialId: TrialId
+): WeaknessSignal[] {
+  if (!summary.tilted) return [];
+  return [
+    {
+      id: "post_error_tilt",
+      domain,
+      title: "Post-error tilt spiral",
+      severity: summary.tiltDrop >= 32 || summary.postErrorAccuracy < 35 ? "high" : "moderate",
+      evidence: `Accuracy dropped from ${summary.normalAccuracy}% in clean flow to ${summary.postErrorAccuracy}% on actions immediately following a mistake.`,
+      trialId,
+    },
+  ];
+}
+
+export function analyzeDecisionHesitation(events: TelemetryEvent[]): HesitationSummary {
+  const revisionTypes = new Set([
+    "draft_change",
+    "slot_edit",
+    "target_switch",
+    "field_toggle",
+  ]);
+  const submissionTypes = new Set([
+    "cipher_probe",
+    "alibi_audit",
+    "warroom_message",
+    "table_exchange",
+    "bribe_choice",
+    "double_agent_turn",
+  ]);
+
+  const totalRevisions = events.filter((e) => revisionTypes.has(e.type)).length;
+  const totalSubmissions = Math.max(
+    1,
+    events.filter((e) => submissionTypes.has(e.type)).length
+  );
+  const revisionsPerAction = Number((totalRevisions / totalSubmissions).toFixed(2));
+  const highHesitation = totalRevisions >= 6 && revisionsPerAction >= 2.2;
+
+  return {
+    totalRevisions,
+    revisionsPerAction,
+    highHesitation,
+  };
+}
+
+export function buildWeaknessFromHesitation(
+  summary: HesitationSummary,
+  domain: SkillDomain,
+  trialId: TrialId,
+  accuracyScore: number
+): WeaknessSignal[] {
+  if (!summary.highHesitation || accuracyScore >= 72) return [];
+  return [
+    {
+      id: "decision_hesitation",
+      domain,
+      title: "High decision churn before committing",
+      severity: summary.revisionsPerAction >= 3.5 ? "high" : "moderate",
+      evidence: `Changed or reversed choices ${summary.totalRevisions} times (${summary.revisionsPerAction} edits per locked move) while final accuracy stayed at ${accuracyScore}/100.`,
+      trialId,
+    },
+  ];
+}
+
+export function analyzeTypingFluency(events: TelemetryEvent[]): TypingFluencySummary {
+  const chatTypes = new Set(["warroom_message", "table_exchange", "double_agent_turn"]);
+  const chatEvents = events.filter((e) => chatTypes.has(e.type));
+
+  if (chatEvents.length === 0) {
+    return {
+      avgWordCount: 0,
+      avgRevisionRatio: 0,
+      avgHesitationMs: 0,
+      overexplaining: false,
+    };
+  }
+
+  let wordSum = 0;
+  let ratioSum = 0;
+  let ratioCount = 0;
+  let hesitationSum = 0;
+  let hesitationCount = 0;
+
+  for (const e of chatEvents) {
+    const wc = typeof e.meta?.wordCount === "number" ? e.meta.wordCount : 0;
+    wordSum += wc;
+
+    const backspaces =
+      typeof e.meta?.backspaceCount === "number" ? e.meta.backspaceCount : 0;
+    const charsTyped =
+      typeof e.meta?.charsTyped === "number" ? e.meta.charsTyped : 0;
+    if (charsTyped > 0) {
+      ratioSum += backspaces / charsTyped;
+      ratioCount += 1;
+    }
+
+    const hes = typeof e.meta?.hesitationMs === "number" ? e.meta.hesitationMs : 0;
+    if (hes > 0) {
+      hesitationSum += hes;
+      hesitationCount += 1;
+    }
+  }
+
+  const avgWordCount = Math.round(wordSum / chatEvents.length);
+  const avgRevisionRatio =
+    ratioCount > 0 ? Number((ratioSum / ratioCount).toFixed(2)) : 0;
+  const avgHesitationMs =
+    hesitationCount > 0 ? Math.round(hesitationSum / hesitationCount) : 0;
+  const overexplaining = avgWordCount >= 48 && avgRevisionRatio >= 0.28;
+
+  return {
+    avgWordCount,
+    avgRevisionRatio,
+    avgHesitationMs,
+    overexplaining,
+  };
+}
+
+export function buildWeaknessFromFluency(
+  summary: TypingFluencySummary,
+  domain: SkillDomain,
+  trialId: TrialId,
+  rawScore: number
+): WeaknessSignal[] {
+  if (!summary.overexplaining || rawScore >= 76) return [];
+  return [
+    {
+      id: "defensive_overexplaining",
+      domain,
+      title: "Defensive over-explaining under scrutiny",
+      severity: summary.avgRevisionRatio >= 0.4 ? "high" : "moderate",
+      evidence: `Averaged ${summary.avgWordCount} words per reply with a ${Math.round(summary.avgRevisionRatio * 100)}% backspace revision rate, signaling tense over-justification.`,
+      trialId,
+    },
+  ];
 }
 
 export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTelemetrySummary {
@@ -42,6 +278,15 @@ export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTeleme
       ? (criticals.filter((e) => e.correct).length / criticals.length) * 100
       : baselineAcc;
 
+  const adaptiveItems = actions.map((e) => ({
+    correct: Boolean(e.correct),
+    difficultyTier:
+      typeof e.meta?.difficultyTier === "number" ? e.meta.difficultyTier : 1.0,
+    weight: e.meta?.priority === "critical" ? 1.35 : 1.0,
+  }));
+  const irtSummary = computeDifficultyAdjustedAccuracy(adaptiveItems, Math.round(baselineAcc));
+  const tilt = analyzePostErrorTilt(events, ["fault_action"]);
+
   return {
     baselineAccuracy: Math.round(baselineAcc),
     redZoneAccuracy: Math.round(redZoneAcc),
@@ -50,6 +295,10 @@ export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTeleme
     panicMisclicks,
     resolvedCount: actions.filter((e) => e.correct).length,
     criticalSavedRate: Math.round(criticalSavedRate),
+    difficultyAdjustedScore: irtSummary.difficultyAdjustedScore,
+    peakDifficultyTier: irtSummary.peakDifficultyTier,
+    postErrorTiltDrop: tilt.tiltDrop,
+    postErrorAccuracy: tilt.postErrorAccuracy,
   };
 }
 

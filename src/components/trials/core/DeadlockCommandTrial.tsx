@@ -4,6 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
 import { studioAudio } from "@/lib/audio";
 import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import {
+  analyzeDecisionHesitation,
+  analyzeTypingFluency,
+  buildWeaknessFromFluency,
+  buildWeaknessFromHesitation,
+} from "@/lib/telemetry";
 import { generateDeadlockScenario } from "@/lib/trials/generators";
 import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
@@ -36,6 +42,8 @@ export function DeadlockCommandTrial({
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
 
   const startedAtRef = useRef<number>(0);
+  const turnPromptTsRef = useRef<number>(0);
+  const typingRef = useRef({ firstKeyTs: 0, backspaces: 0, charsTyped: 0 });
   const rubricSamplesRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
   const trustDeltasRef = useRef<Record<string, number>>({});
   const threatDeltasRef = useRef<Record<string, number>>({});
@@ -57,7 +65,10 @@ export function DeadlockCommandTrial({
   }, [phase, assignments, finalDirective]);
 
   function startTrial() {
-    startedAtRef.current = Date.now();
+    const now = Date.now();
+    startedAtRef.current = now;
+    turnPromptTsRef.current = now;
+    typingRef.current = { firstKeyTs: 0, backspaces: 0, charsTyped: 0 };
     telemetryRef.current = [];
     rubricSamplesRef.current = [];
     trustDeltasRef.current = {};
@@ -91,12 +102,26 @@ export function DeadlockCommandTrial({
     setChat(nextChat);
     setTurnsSent((t) => t + 1);
 
+    const now = Date.now();
+    const tStats = typingRef.current;
+    const hesitationMs =
+      tStats.firstKeyTs > 0 && turnPromptTsRef.current > 0
+        ? Math.min(60000, Math.max(0, tStats.firstKeyTs - turnPromptTsRef.current))
+        : 0;
+    typingRef.current = { firstKeyTs: 0, backspaces: 0, charsTyped: 0 };
+    turnPromptTsRef.current = now;
+
     telemetryRef.current.push({
       type: "warroom_message",
-      ts: Date.now(),
+      ts: now,
       remainingMs: remainingSec * 1000,
       inRedZone: remainingSec <= 45,
-      meta: { wordCount: msg.split(/\s+/).length },
+      meta: {
+        wordCount: msg.split(/\s+/).length,
+        backspaceCount: tStats.backspaces,
+        charsTyped: tStats.charsTyped,
+        hesitationMs,
+      },
     });
 
     try {
@@ -233,6 +258,13 @@ export function DeadlockCommandTrial({
       });
     }
 
+    const fluency = analyzeTypingFluency(telemetryRef.current);
+    const hesitation = analyzeDecisionHesitation(telemetryRef.current);
+    weaknesses.push(
+      ...buildWeaknessFromFluency(fluency, "leadership", "deadlock-command", rawScore),
+      ...buildWeaknessFromHesitation(hesitation, "leadership", "deadlock-command", rawScore)
+    );
+
     const result: TrialResult = {
       trialId: "deadlock-command",
       mode,
@@ -246,6 +278,7 @@ export function DeadlockCommandTrial({
         commScore,
         optimalMatches,
         turnsTaken: turnsSent,
+        avgRevisionRatio: fluency.avgRevisionRatio,
       },
       domainContributions: {
         leadership: rawScore,
@@ -342,6 +375,14 @@ export function DeadlockCommandTrial({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.key === "Backspace") {
+                    typingRef.current.backspaces += 1;
+                  } else if (e.key.length === 1) {
+                    if (typingRef.current.firstKeyTs === 0) {
+                      typingRef.current.firstKeyTs = Date.now();
+                    }
+                    typingRef.current.charsTyped += 1;
+                  }
                   if (e.key === "Enter") {
                     e.preventDefault();
                     sendWarRoomMessage();
@@ -384,9 +425,12 @@ export function DeadlockCommandTrial({
                   <select
                     id={task.id}
                     value={assignments[task.id] ?? ""}
-                    onChange={(e) =>
-                      setAssignments((prev) => ({ ...prev, [task.id]: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      if (assignments[task.id] && assignments[task.id] !== e.target.value) {
+                        telemetryRef.current.push({ type: "target_switch", ts: Date.now() });
+                      }
+                      setAssignments((prev) => ({ ...prev, [task.id]: e.target.value }));
+                    }}
                     className="w-full rounded-lg border border-hairline-strong bg-panel px-3 py-2 text-sm text-ink focus:border-brass focus:outline-none"
                   >
                     {cast.map((member) => (

@@ -343,8 +343,15 @@ export function computeCrossModifiers(
     typeof redlineResult?.subMetrics.accuracyDecay === "number"
       ? Math.max(0, redlineResult.subMetrics.accuracyDecay)
       : 10;
+  const tiltPenalty =
+    typeof redlineResult?.subMetrics.postErrorTiltDrop === "number"
+      ? Math.max(0, redlineResult.subMetrics.postErrorTiltDrop - 12) * 0.25
+      : 0;
   const stressResilience = clamp(
-    coreScores.pressure * 0.65 + coreScores.adaptability * 0.35 - decayPenalty * 0.4,
+    coreScores.pressure * 0.65 +
+      coreScores.adaptability * 0.35 -
+      decayPenalty * 0.4 -
+      tiltPenalty,
     10,
     98
   );

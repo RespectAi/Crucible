@@ -4,6 +4,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, GripVertical, Lock, RotateCcw, X } from "lucide-react";
 import { studioAudio } from "@/lib/audio";
 import {
+  analyzeDecisionHesitation,
+  buildWeaknessFromHesitation,
+} from "@/lib/telemetry";
+import {
   CIPHER_SYMBOLS,
   evaluateCipherGuess,
   generateCipherVault,
@@ -42,6 +46,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
   const [statusMessage, setStatusMessage] = useState<string>("");
 
   const startedAtRef = useRef<number>(0);
+  const slotEditCountRef = useRef<number>(0);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const finishedRef = useRef(false);
 
@@ -62,6 +67,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
 
   function startTrial() {
     startedAtRef.current = Date.now();
+    slotEditCountRef.current = 0;
     telemetryRef.current = [];
     finishedRef.current = false;
     setRemainingSec(puzzle.timeLimitSec);
@@ -75,8 +81,19 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
     studioAudio.play("confirm");
   }
 
+  function recordSilentSlotEdit() {
+    slotEditCountRef.current += 1;
+    if (slotEditCountRef.current <= 60) {
+      telemetryRef.current.push({
+        type: "slot_edit",
+        ts: Date.now(),
+      });
+    }
+  }
+
   function placeSymbolInSlot(symbol: CipherSymbol, targetSlot: number, fromSlot: number | null) {
     if (phase !== "active") return;
+    recordSilentSlotEdit();
     setCurrentSlots((prev) => {
       const next = [...prev];
       const existingIdx = next.indexOf(symbol);
@@ -120,6 +137,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
   }
 
   function clearSlot(idx: number) {
+    recordSilentSlotEdit();
     setCurrentSlots((prev) => {
       const copy = [...prev];
       copy[idx] = null;
@@ -142,6 +160,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
       return;
     }
     // Tap-to-swap two slots smoothly (great on touchscreens!)
+    recordSilentSlotEdit();
     setCurrentSlots((prev) => {
       const next = [...prev];
       const tmp = next[idx];
@@ -292,6 +311,11 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
       });
     }
 
+    const hesitation = analyzeDecisionHesitation(telemetryRef.current);
+    weaknesses.push(
+      ...buildWeaknessFromHesitation(hesitation, "logic", "cipher-vault", rawScore)
+    );
+
     const result: TrialResult = {
       trialId: "cipher-vault",
       mode,
@@ -305,6 +329,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
         probesUsed: allProbes.length,
         contradictions,
         deductiveEfficiency,
+        slotRevisions: slotEditCountRef.current,
       },
       domainContributions: {
         logic: rawScore,

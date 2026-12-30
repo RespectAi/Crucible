@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { studioAudio } from "@/lib/audio";
 import {
   analyzeHiddenRuleTelemetry,
+  analyzePostErrorTilt,
   buildWeaknessFromHiddenRule,
+  buildWeaknessFromTilt,
 } from "@/lib/telemetry";
 import {
   generateHiddenRuleDeck,
@@ -101,7 +103,13 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
   const finishTrial = useCallback(() => {
     setPhase("done");
     const summary = analyzeHiddenRuleTelemetry(telemetryRef.current);
-    const weaknesses = buildWeaknessFromHiddenRule(summary, "hidden-rule");
+    const tilt = analyzePostErrorTilt(telemetryRef.current, ["rule_sort"]);
+    const baseWeaknesses = buildWeaknessFromHiddenRule(summary, "hidden-rule");
+    const tiltWeaknesses =
+      tilt.tilted && summary.postErrorRecoveryRate < 55
+        ? buildWeaknessFromTilt(tilt, "adaptability", "hidden-rule")
+        : [];
+    const weaknesses = [...baseWeaknesses, ...tiltWeaknesses];
 
     const lagPenalty = Math.max(0, summary.avgAdaptationLag - 1.8) * 9;
     const persevPenalty = summary.perseverativeErrors * 3.5;
@@ -138,6 +146,7 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
         perseverativeErrors: summary.perseverativeErrors,
         avgAdaptationLag: summary.avgAdaptationLag,
         postErrorRecoveryRate: summary.postErrorRecoveryRate,
+        postErrorTiltDrop: tilt.tiltDrop,
       },
       domainContributions: {
         adaptability: rawScore,
