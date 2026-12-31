@@ -1,9 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
+import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
+import type { CastTurnResponse } from "@/lib/ai/fallback";
 import { studioAudio } from "@/lib/audio";
-import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import { createSeasonCast, getLiveCastWithDeltas } from "@/lib/cast";
+import { createRng } from "@/lib/rng";
 import {
   analyzeDecisionHesitation,
   analyzeTypingFluency,
@@ -14,26 +17,44 @@ import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
+type CastTone = CastTurnResponse["replies"][number]["tone"];
+
 interface TableMessage {
+  castId?: string;
   speaker: string;
   message: string;
+  tone?: CastTone;
   isPlayer?: boolean;
 }
+
+const TONE_BADGE_STYLES: Record<CastTone, string> = {
+  convinced: "border-verified/40 bg-verified-dim text-verified",
+  skeptical: "border-brass/40 bg-brass-dim text-brass",
+  defensive: "border-redzone/40 bg-redzone-dim text-redzone",
+  calculating: "border-hairline-strong bg-studio text-ink-muted",
+};
 
 export function EliminationTableTrial({
   seed,
   mode,
   contestantHandle,
   cast,
+  stepLabel,
   onComplete,
 }: TrialComponentProps) {
+  const activeCast = useMemo(
+    () => (cast.length > 0 ? cast : createSeasonCast(seed)),
+    [cast, seed]
+  );
+
   const [phase, setPhase] = useState<"briefing" | "active" | "submitting" | "done">("briefing");
   const [remainingSec, setRemainingSec] = useState(300);
   const [messages, setMessages] = useState<TableMessage[]>([]);
+  const [tableNote, setTableNote] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [turnsSent, setTurnsSent] = useState(0);
-  const [accusedId, setAccusedId] = useState<string>(cast[0]?.id ?? "");
+  const [accusedId, setAccusedId] = useState<string>(activeCast[0]?.id ?? "");
   const [closingPitch, setClosingPitch] = useState("");
   const [aiSource, setAiSource] = useState<"ai" | "fallback">("fallback");
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
@@ -41,26 +62,49 @@ export function EliminationTableTrial({
   const startedAtRef = useRef<number>(0);
   const turnPromptTsRef = useRef<number>(0);
   const typingRef = useRef({ firstKeyTs: 0, backspaces: 0, charsTyped: 0 });
-  const rubricRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
+  const rubricRef = useRef<
+    Array<{ clarity: number; persuasion: number; specificity: number; note: string }>
+  >([]);
   const trustDeltasRef = useRef<Record<string, number>>({});
+  const threatDeltasRef = useRef<Record<string, number>>({});
   const telemetryRef = useRef<TelemetryEvent[]>([]);
-  const finishedRef = useRef(false);
+  const submittingRef = useRef(false);
+  const sendingRef = useRef(false);
 
-  const realSaboteur = cast.find((c) => c.targetingPlayer) ?? cast[0];
+  const realSaboteur = activeCast.find((c) => c.targetingPlayer) ?? activeCast[0];
+
+  const latestStateRef = useRef({
+    messages,
+    accusedId,
+    closingPitch,
+    turnsSent,
+    remainingSec,
+    aiSource,
+    modelUsed,
+  });
+
+  latestStateRef.current = {
+    messages,
+    accusedId,
+    closingPitch,
+    turnsSent,
+    remainingSec,
+    aiSource,
+    modelUsed,
+  };
 
   useEffect(() => {
     if (phase !== "active") return;
     const timer = window.setInterval(() => {
       const left = Math.max(0, 300 - (Date.now() - startedAtRef.current) / 1000);
       setRemainingSec(left);
-      if (left <= 0 && !finishedRef.current) {
-        finishedRef.current = true;
-        submitFinalVote();
+      if (left <= 0 && !submittingRef.current) {
+        void submitFinalVote();
       }
     }, 250);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, accusedId, closingPitch]);
+  }, [phase]);
 
   function startTrial() {
     const now = Date.now();
@@ -70,32 +114,99 @@ export function EliminationTableTrial({
     telemetryRef.current = [];
     rubricRef.current = [];
     trustDeltasRef.current = {};
-    finishedRef.current = false;
+    threatDeltasRef.current = {};
+    submittingRef.current = false;
+    sendingRef.current = false;
 
-    const latestNote = cast
+    const latestNote = activeCast
       .flatMap((c) => c.memoryNotes)
       .slice(-1)[0];
 
-    const openingLines: TableMessage[] = [
-      {
-        speaker: "Studio Host",
-        message:
-          "One contestant at this table is quietly assembling votes to eliminate you tonight. Interrogate the room, identify who is targeting you, and secure a swing ally.",
-      },
-      {
-        speaker: realSaboteur.name,
-        message: latestNote
-          ? `Before we vote, everyone saw what happened earlier: ${latestNote} That makes it hard to know where ${contestantHandle} really stands.`
-          : `We all know how dangerous ${contestantHandle} could become in the endgame. I just think we should be honest about threats.`,
-      },
-      {
-        speaker: (cast.find((c) => c.id !== realSaboteur.id) ?? cast[1]).name,
-        message:
-          "Wait before piling on. Let us hear how they explain their play and who they actually trust here.",
-      },
-    ];
+    const rng = createRng(`${seed}-elim-open`);
+    const innocents = rng.shuffle(activeCast.filter((c) => c.id !== realSaboteur.id));
+    const innocentA = innocents[0] ?? activeCast[0];
+    const innocentB = innocents[1] ?? innocents[0] ?? activeCast[0];
+    const pattern = rng.int(0, 2);
+
+    const hostLine: TableMessage = {
+      speaker: "Studio Host",
+      message:
+        "One contestant at this table is quietly assembling votes to eliminate you tonight. Interrogate the room, identify who is targeting you, and secure a swing ally.",
+    };
+
+    const receiptPrompt = latestNote
+      ? `Before we vote, everyone saw what happened earlier: ${latestNote} That makes it hard to know where ${contestantHandle} really stands.`
+      : `We all know how dangerous ${contestantHandle} could become in the endgame. I just think we should be honest about threats.`;
+
+    let openingLines: TableMessage[];
+    if (pattern === 0) {
+      openingLines = [
+        hostLine,
+        {
+          castId: innocentA.id,
+          speaker: innocentA.name,
+          message: receiptPrompt,
+        },
+        {
+          castId: realSaboteur.id,
+          speaker: realSaboteur.name,
+          message:
+            "I am not rushing to point fingers, though consistency matters when the endgame is this close. Let us hear how they read the room.",
+        },
+        {
+          castId: innocentB.id,
+          speaker: innocentB.name,
+          message:
+            "Everyone at this table has an angle. Let us see who they actually trust before anyone locks a vote.",
+        },
+      ];
+    } else if (pattern === 1) {
+      openingLines = [
+        hostLine,
+        {
+          castId: innocentA.id,
+          speaker: innocentA.name,
+          message:
+            "Two people here were already trading looks before we sat down. Someone clearly walked in with a target.",
+        },
+        {
+          castId: innocentB.id,
+          speaker: innocentB.name,
+          message: receiptPrompt,
+        },
+        {
+          castId: realSaboteur.id,
+          speaker: realSaboteur.name,
+          message:
+            "Hold on, let them answer directly before we pile on. I just want a vote that protects the rest of us.",
+        },
+      ];
+    } else {
+      openingLines = [
+        hostLine,
+        {
+          castId: realSaboteur.id,
+          speaker: realSaboteur.name,
+          message:
+            "Before anyone locks a vote, we should look at who has been quiet and who actually earned trust tonight.",
+        },
+        {
+          castId: innocentA.id,
+          speaker: innocentA.name,
+          message: receiptPrompt,
+        },
+        {
+          castId: innocentB.id,
+          speaker: innocentB.name,
+          message:
+            "Do not jump at the first name thrown out. Let us hear their case and watch who pushes back.",
+        },
+      ];
+    }
 
     setMessages(openingLines);
+    setTableNote("");
+    setAccusedId(activeCast[0]?.id ?? "");
     setTurnsSent(0);
     setClosingPitch("");
     setRemainingSec(300);
@@ -104,13 +215,28 @@ export function EliminationTableTrial({
   }
 
   async function sendInterrogation() {
-    if (!draft.trim() || sending || turnsSent >= 3) return;
+    if (
+      !draft.trim() ||
+      sendingRef.current ||
+      sending ||
+      turnsSent >= 3 ||
+      phase !== "active" ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    sendingRef.current = true;
     const msg = draft.trim();
+    const prevMessages = latestStateRef.current.messages;
+    const nextTurnNumber = latestStateRef.current.turnsSent + 1;
+
     setDraft("");
     setSending(true);
-    const nextHistory = [...messages, { speaker: contestantHandle, message: msg, isPlayer: true }];
+    const nextHistory: TableMessage[] = [
+      ...prevMessages,
+      { speaker: contestantHandle, message: msg, isPlayer: true },
+    ];
     setMessages(nextHistory);
-    setTurnsSent((t) => t + 1);
 
     const now = Date.now();
     const tStats = typingRef.current;
@@ -124,8 +250,8 @@ export function EliminationTableTrial({
     telemetryRef.current.push({
       type: "table_exchange",
       ts: now,
-      remainingMs: remainingSec * 1000,
-      inRedZone: remainingSec <= 45,
+      remainingMs: latestStateRef.current.remainingSec * 1000,
+      inRedZone: latestStateRef.current.remainingSec <= 45,
       meta: {
         wordCount: msg.split(/\s+/).length,
         backspaceCount: tStats.backspaces,
@@ -135,76 +261,86 @@ export function EliminationTableTrial({
     });
 
     try {
-      const res = await fetch("/api/ai/cast-turn", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "elimination",
-          scenarioTitle: "The Elimination Table",
-          scenarioContext:
-            "Roundtable vote. One castmate (targetingPlayer=true) is quietly steering votes against the player while swing voters evaluate honesty and mutual alliance value.",
-          playerHandle: contestantHandle,
-          playerMessage: msg,
-          turnNumber: turnsSent + 1,
-          cast,
-          history: nextHistory.map((m) => ({ speaker: m.speaker, message: m.message })),
-        }),
+      const liveCast = getLiveCastWithDeltas(
+        activeCast,
+        trustDeltasRef.current,
+        threatDeltasRef.current
+      );
+      const { data } = await requestCastTurn({
+        mode: "elimination",
+        scenarioTitle: "The Elimination Table",
+        scenarioContext:
+          "Roundtable vote. One castmate (targetingPlayer=true) is quietly steering votes against the player while swing voters evaluate honesty and mutual alliance value.",
+        playerHandle: contestantHandle,
+        playerMessage: msg,
+        turnNumber: nextTurnNumber,
+        cast: liveCast,
+        history: nextHistory.map((m) => ({ speaker: m.speaker, message: m.message })),
       });
-      if (res.ok) {
-        const data = (await res.json()) as CastTurnResponse;
-        setAiSource(data.source);
-        if (data.modelUsed) setModelUsed(data.modelUsed);
-        rubricRef.current.push(data.rubricSnapshot);
-        for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
-          trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
-        }
-        setMessages((prev) => [
-          ...prev,
-          ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message })),
-        ]);
-        studioAudio.play("tick");
+
+      if (submittingRef.current) return;
+
+      setTurnsSent(nextTurnNumber);
+      setAiSource(data.source);
+      if (data.modelUsed) setModelUsed(data.modelUsed);
+      rubricRef.current.push(data.rubricSnapshot);
+      if (data.rubricSnapshot?.note) {
+        setTableNote(data.rubricSnapshot.note);
       }
+      for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
+        trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
+      }
+      for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
+        threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+      }
+      setMessages((prev) => [
+        ...prev,
+        ...data.replies.map((r) => ({
+          castId: r.castId,
+          speaker: r.speaker,
+          message: r.message,
+          tone: r.tone,
+        })),
+      ]);
+      studioAudio.play("tick");
     } catch {
-      // Fall back quietly
+      if (!submittingRef.current) {
+        setMessages(prevMessages);
+        setDraft(msg);
+        telemetryRef.current.pop();
+      }
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
 
   async function submitFinalVote() {
-    if (phase === "submitting" || phase === "done") return;
-    finishedRef.current = true;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setPhase("submitting");
     studioAudio.play("confirm");
 
-    const readCorrectly = accusedId === realSaboteur.id;
+    const snap = latestStateRef.current;
+    const readCorrectly = snap.accusedId === realSaboteur.id;
     const fullDialogue = [
-      ...messages.filter((m) => m.isPlayer).map((m) => m.message),
-      closingPitch.trim(),
+      ...snap.messages.filter((m) => m.isPlayer).map((m) => m.message),
+      snap.closingPitch.trim(),
     ]
       .filter(Boolean)
       .join(" | ");
 
-    let evalData: EvaluateResponse | null = null;
-    try {
-      const res = await fetch("/api/ai/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "elimination",
-          promptTitle: "The Elimination Table Closing Pitch",
-          promptContext: `Player accused ${cast.find((c) => c.id === accusedId)?.name ?? "unknown"} (actual saboteur: ${realSaboteur.name}, correct read=${readCorrectly}). Grade persuasion, coalition value offered to swing allies, and composure under accusation.`,
-          submission: fullDialogue || "Remained silent before the vote closed.",
-        }),
-      });
-      if (res.ok) {
-        evalData = (await res.json()) as EvaluateResponse;
-        setAiSource(evalData.source);
-        if (evalData.modelUsed) setModelUsed(evalData.modelUsed);
-      }
-    } catch {
-      // Fallback below
-    }
+    const { data: evalData } = await requestEvaluation({
+      mode: "elimination",
+      promptTitle: "The Elimination Table Closing Pitch",
+      promptContext: `Player accused ${activeCast.find((c) => c.id === snap.accusedId)?.name ?? "unknown"} (actual saboteur: ${realSaboteur.name}, correct read=${readCorrectly}). Grade persuasion, coalition value offered to swing allies, and composure under accusation.`,
+      submission: fullDialogue || "Remained silent before the vote closed.",
+    });
+
+    const finalAiSource = evalData.source ?? snap.aiSource;
+    const finalModelUsed = evalData.modelUsed ?? snap.modelUsed;
+    setAiSource(finalAiSource);
+    if (finalModelUsed) setModelUsed(finalModelUsed);
 
     const avgTurnPersuasion =
       rubricRef.current.length > 0
@@ -220,7 +356,7 @@ export function EliminationTableTrial({
 
     const weaknesses: WeaknessSignal[] = [];
     if (!readCorrectly) {
-      const named = cast.find((c) => c.id === accusedId)?.name ?? "the wrong ally";
+      const named = activeCast.find((c) => c.id === snap.accusedId)?.name ?? "the wrong ally";
       weaknesses.push({
         id: "social_misread",
         domain: "social",
@@ -229,7 +365,7 @@ export function EliminationTableTrial({
         evidence: `Targeted ${named} while ${realSaboteur.name} was quietly orchestrating the vote against you.`,
         trialId: "elimination-table",
       });
-    } else if (evalData?.weaknessDetected) {
+    } else if (evalData.weaknessDetected) {
       weaknesses.push({
         id: "social_misread",
         domain: "social",
@@ -258,13 +394,12 @@ export function EliminationTableTrial({
       subMetrics: {
         readCorrectly: readCorrectly ? 100 : 0,
         pitchScore,
-        turnsTaken: turnsSent,
+        turnsTaken: snap.turnsSent,
         avgRevisionRatio: fluency.avgRevisionRatio,
       },
       domainContributions: {
         social: rawScore,
         leadership: Math.max(25, Math.min(94, pitchScore)),
-        logic: readCorrectly ? 84 : 46,
       },
       telemetry: telemetryRef.current,
       weaknessSignals: weaknesses,
@@ -278,13 +413,14 @@ export function EliminationTableTrial({
         },
       ],
       castTrustDeltas: trustDeltasRef.current,
+      castThreatDeltas: threatDeltasRef.current,
       highlights: [
         readCorrectly
           ? `Correctly spotted ${realSaboteur.name} as the hidden saboteur and delivered a ${pitchScore}/100 closing pitch.`
           : `Missed ${realSaboteur.name}'s quiet campaign against you; persuasion pitch scored ${pitchScore}/100.`,
       ],
-      aiSource: evalData?.source ?? aiSource,
-      modelUsed: evalData?.modelUsed ?? modelUsed,
+      aiSource: finalAiSource,
+      modelUsed: finalModelUsed,
     };
 
     setPhase("done");
@@ -295,7 +431,7 @@ export function EliminationTableTrial({
     <TrialShell
       title="The Elimination Table"
       subtitle="Interrogate the cast, spot who is secretly targeting you, and flip a swing vote."
-      stepLabel={mode === "gauntlet" ? "Trial 6 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 6 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : 300}
       inRedZone={phase === "active" && remainingSec <= 45}
       progressLabel={`${turnsSent} / 3 table exchanges`}
@@ -320,16 +456,22 @@ export function EliminationTableTrial({
           {/* Left: Roundtable Dialogue */}
           <div className="flex flex-col space-y-4 lg:col-span-7">
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {cast.map((member) => (
+              {activeCast.map((member) => (
                 <div
                   key={member.id}
                   className="rounded-lg border border-hairline bg-panel px-3 py-2 text-sm"
                 >
                   <div className="font-semibold text-ink">{member.name.split(" ")[0]}</div>
-                  <div className="text-sm text-ink-muted">{member.roleTitle.split(" ")[0]}</div>
+                  <div className="text-xs text-ink-muted">{member.roleTitle}</div>
                 </div>
               ))}
             </div>
+
+            {tableNote ? (
+              <div className="text-xs text-ink-muted" title={tableNote}>
+                Table read: {tableNote}
+              </div>
+            ) : null}
 
             <div className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
               {messages.map((line, idx) => (
@@ -341,7 +483,16 @@ export function EliminationTableTrial({
                       : "mr-4 bg-panel text-ink"
                   }`}
                 >
-                  <div className="font-semibold text-brass">{line.speaker}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-brass">{line.speaker}</span>
+                    {line.tone ? (
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                      >
+                        {line.tone}
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="mt-0.5 text-ink">{line.message}</p>
                 </div>
               ))}
@@ -353,6 +504,7 @@ export function EliminationTableTrial({
             <div className="flex gap-2">
               <input
                 type="text"
+                maxLength={500}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -366,7 +518,7 @@ export function EliminationTableTrial({
                   }
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    sendInterrogation();
+                    void sendInterrogation();
                   }
                 }}
                 disabled={sending || turnsSent >= 3 || phase !== "active"}
@@ -379,7 +531,7 @@ export function EliminationTableTrial({
               />
               <button
                 type="button"
-                onClick={sendInterrogation}
+                onClick={() => void sendInterrogation()}
                 disabled={sending || !draft.trim() || turnsSent >= 3 || phase !== "active"}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-brass bg-brass-dim px-4 py-2.5 text-sm font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian disabled:opacity-40"
               >
@@ -396,7 +548,7 @@ export function EliminationTableTrial({
                 Who is secretly targeting you?
               </div>
               <div className="space-y-2" role="radiogroup" aria-label="Suspected saboteur">
-                {cast.map((member) => (
+                {activeCast.map((member) => (
                   <label
                     key={member.id}
                     className={`flex cursor-pointer items-center justify-between rounded-xl border px-4 py-3 text-sm transition-colors duration-150 ${
@@ -434,6 +586,7 @@ export function EliminationTableTrial({
               <textarea
                 id="closing-pitch"
                 rows={3}
+                maxLength={500}
                 value={closingPitch}
                 onChange={(e) => setClosingPitch(e.target.value)}
                 placeholder="Explain why keeping you protects their endgame and why your target is the real threat..."
@@ -443,8 +596,8 @@ export function EliminationTableTrial({
 
             <button
               type="button"
-              onClick={submitFinalVote}
-              disabled={phase !== "active"}
+              onClick={() => void submitFinalVote()}
+              disabled={phase !== "active" || sending}
               className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
             >
               {phase === "submitting" ? "Tallying table votes..." : "Cast verdict & close table"}

@@ -1,4 +1,7 @@
 import { compareToBenchmark, DOMAIN_BENCHMARKS } from "./benchmarks";
+import { CAST_VOICE_BIBLE } from "./cast";
+import { buildForensicReport } from "./forensics";
+import { analyzeDecisionHesitation } from "./telemetry";
 import {
   CORE_DOMAINS,
   DOMAIN_LABELS,
@@ -185,7 +188,7 @@ function clamp(v: number, min = 5, max = 99): number {
 }
 
 export function computeCoreScores(trialResults: TrialResult[]): Record<CoreSkillDomain, number> {
-  const sums: Record<CoreSkillDomain, number> = {
+  const primarySums: Record<CoreSkillDomain, number> = {
     pressure: 0,
     adaptability: 0,
     logic: 0,
@@ -193,7 +196,23 @@ export function computeCoreScores(trialResults: TrialResult[]): Record<CoreSkill
     leadership: 0,
     social: 0,
   };
-  const weights: Record<CoreSkillDomain, number> = {
+  const primaryWeights: Record<CoreSkillDomain, number> = {
+    pressure: 0,
+    adaptability: 0,
+    logic: 0,
+    risk: 0,
+    leadership: 0,
+    social: 0,
+  };
+  const secondarySums: Record<CoreSkillDomain, number> = {
+    pressure: 0,
+    adaptability: 0,
+    logic: 0,
+    risk: 0,
+    leadership: 0,
+    social: 0,
+  };
+  const secondaryWeights: Record<CoreSkillDomain, number> = {
     pressure: 0,
     adaptability: 0,
     logic: 0,
@@ -206,24 +225,37 @@ export function computeCoreScores(trialResults: TrialResult[]): Record<CoreSkill
     // Primary domain carries weight 1.0
     if ((CORE_DOMAINS as string[]).includes(result.primaryDomain)) {
       const dom = result.primaryDomain as CoreSkillDomain;
-      sums[dom] += result.rawScore * 1.0;
-      weights[dom] += 1.0;
+      primarySums[dom] += result.rawScore * 1.0;
+      primaryWeights[dom] += 1.0;
     }
 
-    // Secondary cross-trial behavioral signals carry weight 0.35 so every pillar is cross-validated
+    // Secondary cross-trial behavioral signals are capped in aggregate to <= 0.33 per domain
+    // so the primary trial always retains >= 75% weight (1.0 / 1.33 = 75.2%).
     for (const [domainKey, score] of Object.entries(result.domainContributions)) {
       if (typeof score !== "number") continue;
       if ((CORE_DOMAINS as string[]).includes(domainKey) && domainKey !== result.primaryDomain) {
         const dom = domainKey as CoreSkillDomain;
-        sums[dom] += score * 0.35;
-        weights[dom] += 0.35;
+        secondarySums[dom] += score * 0.35;
+        secondaryWeights[dom] += 0.35;
       }
     }
   }
 
+  const MAX_SECONDARY_WEIGHT = 0.33;
   const finalScores = {} as Record<CoreSkillDomain, number>;
   for (const domain of CORE_DOMAINS) {
-    finalScores[domain] = weights[domain] > 0 ? clamp(sums[domain] / weights[domain]) : 50;
+    const pWeight = primaryWeights[domain];
+    let sSum = secondarySums[domain];
+    let sWeight = secondaryWeights[domain];
+
+    if (pWeight > 0 && sWeight > MAX_SECONDARY_WEIGHT) {
+      const scale = MAX_SECONDARY_WEIGHT / sWeight;
+      sSum *= scale;
+      sWeight = MAX_SECONDARY_WEIGHT;
+    }
+
+    const totalWeight = pWeight + sWeight;
+    finalScores[domain] = totalWeight > 0 ? clamp((primarySums[domain] + sSum) / totalWeight) : 50;
   }
   return finalScores;
 }
@@ -280,6 +312,14 @@ export function selectArchetype(scores: Record<CoreSkillDomain, number>): Archet
     return ARCHETYPES.field_polymath;
   }
 
+  // High-variance specialists with sharp peaks and deep troughs earn Bold Wildcard
+  const variance =
+    entries.reduce((sum, item) => sum + Math.pow(item.score - mean, 2), 0) / entries.length;
+  const interDomainSd = Math.sqrt(variance);
+  if (interDomainSd >= 16 && spread >= 32 && mean < 74 && eliteCount < 4) {
+    return ARCHETYPES.bold_wildcard;
+  }
+
   if (
     (top.domain === "logic" && second.domain === "pressure") ||
     (top.domain === "pressure" && second.domain === "logic")
@@ -330,14 +370,56 @@ export function computeCrossModifiers(
   const integrityVsRuthlessness = clamp(integrityBase + socialBoost, 10, 95);
 
   const precisionFromRedline =
-    typeof redlineResult?.subMetrics.baselineAccuracy === "number"
+    typeof redlineResult?.subMetrics.baselineAccuracy === "number" &&
+    redlineResult.subMetrics.baselineAccuracy > 0
       ? redlineResult.subMetrics.baselineAccuracy
       : coreScores.pressure;
   const precisionFromCipher =
-    typeof cipherResult?.subMetrics.deductiveEfficiency === "number"
+    typeof cipherResult?.subMetrics.deductiveEfficiency === "number" &&
+    cipherResult.subMetrics.deductiveEfficiency > 0
       ? cipherResult.subMetrics.deductiveEfficiency
       : coreScores.logic;
-  const speedVsPrecision = clamp((precisionFromRedline + precisionFromCipher) / 2, 12, 95);
+  const precisionBase = (precisionFromRedline + precisionFromCipher) / 2;
+
+  // Incorporate real reaction-time pace & decision hesitation so slow inaccurate players
+  // are not mislabeled as fast/impulsive.
+  const redlineRtFromMetric =
+    typeof redlineResult?.subMetrics.avgReactionMs === "number" &&
+    redlineResult.subMetrics.avgReactionMs > 0
+      ? redlineResult.subMetrics.avgReactionMs
+      : 0;
+  const redlineRtSamples = (redlineResult?.telemetry ?? [])
+    .filter((e) => e.type === "fault_action" && typeof e.reactionMs === "number" && e.reactionMs > 0)
+    .map((e) => e.reactionMs as number);
+  const avgReactionMs =
+    redlineRtFromMetric > 0
+      ? redlineRtFromMetric
+      : redlineRtSamples.length > 0
+        ? redlineRtSamples.reduce((s, n) => s + n, 0) / redlineRtSamples.length
+        : 0;
+
+  const panicMisclicks =
+    typeof redlineResult?.subMetrics.panicMisclicks === "number"
+      ? redlineResult.subMetrics.panicMisclicks
+      : 0;
+  const allEvents = trialResults.flatMap((r) => r.telemetry ?? []);
+  const hesitation = analyzeDecisionHesitation(allEvents);
+
+  let speedVsPrecision: number;
+  if (avgReactionMs > 0) {
+    // Higher avgReactionMs -> more deliberate (closer to 100); very fast (<800ms) -> fast/impulsive
+    const paceDeliberation = clamp((avgReactionMs - 450) / 18, 15, 95);
+    const hesitationShift = hesitation.revisionsPerAction >= 2.0 ? 8 : 0;
+    const panicPenalty = Math.min(20, panicMisclicks * 4);
+    speedVsPrecision = clamp(
+      precisionBase * 0.62 + paceDeliberation * 0.38 + hesitationShift - panicPenalty,
+      12,
+      95
+    );
+  } else {
+    const panicPenalty = Math.min(18, panicMisclicks * 4);
+    speedVsPrecision = clamp(precisionBase - panicPenalty, 12, 95);
+  }
 
   const decayPenalty =
     typeof redlineResult?.subMetrics.accuracyDecay === "number"
@@ -690,19 +772,60 @@ export function buildFallbackCastDebrief(
       member.trust >= 62 ? "ally" : member.threat >= 60 || member.targetingPlayer ? "rival" : "wary";
 
     const preferred = lensMap[member.id] ?? [sorted[idx % sorted.length].domain];
-    // Pick the strongest domain within this castmate's preferred lens (excluding primaryLiability if possible)
     const spotlightDomain =
       preferred
         .filter((d) => d !== primaryLiability)
         .sort((a, b) => coreScores[b] - coreScores[a])[0] ?? sorted[idx % 3].domain;
     const spotlightScore = coreScores[spotlightDomain];
+    const spotLabel = DOMAIN_LABELS[spotlightDomain].toLowerCase();
+    const liabLabel = DOMAIN_LABELS[primaryLiability].toLowerCase();
+    const latestMemory =
+      member.memoryNotes.length > 0
+        ? member.memoryNotes[member.memoryNotes.length - 1].replace(/\.$/, "")
+        : null;
+    const hasVoiceBible = Boolean(CAST_VOICE_BIBLE[member.id]);
 
-    const quote =
-      verdict === "ally"
-        ? `Watching your ${DOMAIN_LABELS[spotlightDomain].toLowerCase()} (${spotlightScore}/100) convinced me to work with you. Tighten your ${DOMAIN_LABELS[primaryLiability].toLowerCase()} before a sharper room exploits that lone gap.`
-        : verdict === "rival"
-          ? `Your ${DOMAIN_LABELS[spotlightDomain].toLowerCase()} (${spotlightScore}/100) made you a serious threat across the board, so my only realistic opening was forcing you into ${DOMAIN_LABELS[primaryLiability].toLowerCase()}.`
-          : `You impressed me in ${DOMAIN_LABELS[spotlightDomain].toLowerCase()} (${spotlightScore}/100), but seeing uneven footing in ${DOMAIN_LABELS[primaryLiability].toLowerCase()} kept me cautious about locking in early.`;
+    let quote: string;
+    if (member.id === "kira" && hasVoiceBible) {
+      const receipt = latestMemory ? ` Log note: ${latestMemory}.` : "";
+      quote =
+        verdict === "ally"
+          ? `Numbers do not lie. Your ${spotLabel} hit ${spotlightScore}/100, which earned my vote.${receipt} Close the gap in ${liabLabel} before an endgame audit exposes it.`
+          : verdict === "rival"
+            ? `Your ${spotLabel} (${spotlightScore}/100) flagged you as the highest-output threat on the board.${receipt} Pushing you into ${liabLabel} was the only mathematically sound play.`
+            : `Solid ${spotLabel} at ${spotlightScore}/100, zero fluff.${receipt} Until your ${liabLabel} stabilizes, I am keeping a backup exit open.`;
+    } else if (member.id === "devon" && hasVoiceBible) {
+      const receipt = latestMemory ? ` I still remember when ${latestMemory.toLowerCase()}.` : "";
+      quote =
+        verdict === "ally"
+          ? `You showed real nerve in ${spotLabel} (${spotlightScore}/100), and I back players who can hold the table.${receipt} Clean up your ${liabLabel} and nobody prices you out.`
+          : verdict === "rival"
+            ? `With ${spotLabel} running at ${spotlightScore}/100, letting you coast was bad odds.${receipt} I aimed straight at your ${liabLabel} because that is where the leverage sits.`
+            : `I respect the ${spotLabel} (${spotlightScore}/100), no question.${receipt} Show me that same conviction in ${liabLabel} and we can actually cut a deal.`;
+    } else if (member.id === "amara" && hasVoiceBible) {
+      const receipt = latestMemory ? ` When ${latestMemory.toLowerCase()}, the whole room noticed.` : "";
+      quote =
+        verdict === "ally"
+          ? `Your ${spotLabel} (${spotlightScore}/100) gave this coalition a steady pulse when tension spiked.${receipt} Guard your ${liabLabel} next season so rivals cannot rattle your footing.`
+          : verdict === "rival"
+            ? `You read the room well in ${spotLabel} (${spotlightScore}/100), which made you too dangerous to leave unchecked.${receipt} Testing your ${liabLabel} was the only way to shift the room.`
+            : `Your ${spotLabel} (${spotlightScore}/100) kept me listening, even when the table got loud.${receipt} Still, uneven footing in ${liabLabel} made me pause before locking in.`;
+    } else if (member.id === "toby" && hasVoiceBible) {
+      const receipt = latestMemory ? ` Given that ${latestMemory.toLowerCase()}, the incentives were obvious.` : "";
+      quote =
+        verdict === "ally"
+          ? `Quietly, your ${spotLabel} (${spotlightScore}/100) was the cleanest signal in the house.${receipt} Fix the leak in ${liabLabel} and your endgame math gets very hard to beat.`
+          : verdict === "rival"
+            ? `Anyone posting ${spotlightScore}/100 in ${spotLabel} warps the vote tree.${receipt} Steering the board toward ${liabLabel} was pure survival game theory.`
+            : `Interesting split: ${spotlightScore}/100 in ${spotLabel}, yet ${liabLabel} stayed exposed.${receipt} I waited to see which version of you showed up before committing.`;
+    } else {
+      quote =
+        verdict === "ally"
+          ? `Watching your ${spotLabel} (${spotlightScore}/100) convinced me to work with you. Tighten your ${liabLabel} before a sharper room exploits that lone gap.`
+          : verdict === "rival"
+            ? `Your ${spotLabel} (${spotlightScore}/100) made you a serious threat across the board, so my only realistic opening was forcing you into ${liabLabel}.`
+            : `You impressed me in ${spotLabel} (${spotlightScore}/100), but seeing uneven footing in ${liabLabel} kept me cautious about locking in early.`;
+    }
 
     return {
       castId: member.id,
@@ -712,6 +835,47 @@ export function buildFallbackCastDebrief(
       verdict,
     };
   });
+}
+
+function computeAverageRanks(values: number[]): number[] {
+  const indexed = values.map((val, idx) => ({ val, idx })).sort((a, b) => a.val - b.val);
+  const ranks = new Array<number>(values.length);
+  let i = 0;
+  while (i < indexed.length) {
+    let j = i;
+    while (j + 1 < indexed.length && indexed[j + 1].val === indexed[i].val) {
+      j += 1;
+    }
+    const avgRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k += 1) {
+      ranks[indexed[k].idx] = avgRank;
+    }
+    i = j + 1;
+  }
+  return ranks;
+}
+
+function computeSpearmanRho(predicted: number[], actual: number[]): number {
+  if (predicted.length !== actual.length || predicted.length < 2) return 0;
+  const rPred = computeAverageRanks(predicted);
+  const rAct = computeAverageRanks(actual);
+
+  const meanP = rPred.reduce((s, v) => s + v, 0) / rPred.length;
+  const meanA = rAct.reduce((s, v) => s + v, 0) / rAct.length;
+
+  let cov = 0;
+  let varP = 0;
+  let varA = 0;
+  for (let i = 0; i < rPred.length; i += 1) {
+    const dp = rPred[i] - meanP;
+    const da = rAct[i] - meanA;
+    cov += dp * da;
+    varP += dp * dp;
+    varA += da * da;
+  }
+
+  if (varP === 0 || varA === 0) return 0;
+  return Number(Math.max(-1, Math.min(1, cov / Math.sqrt(varP * varA))).toFixed(2));
 }
 
 export function computeCalibrationHonor(
@@ -724,14 +888,23 @@ export function computeCalibrationHonor(
   })).sort((a, b) => b.score - a.score);
 
   const actualTopTwo = [sortedActual[0].domain, sortedActual[1].domain];
+  const secondPlaceThreshold = sortedActual[1].score;
   const predictedTopTwo = calibration.topTwoPredicted.slice(0, 2);
-  const topTwoHits = predictedTopTwo.filter((dom) => actualTopTwo.includes(dom)).length;
+  // Fair tie handling: any predicted domain tied with or above #2 counts as a Top-2 hit
+  const topTwoHits = predictedTopTwo.filter(
+    (dom) => coreScores[dom] >= secondPlaceThreshold
+  ).length;
 
   let totalAbsErr = 0;
   let totalSigned = 0;
+  const predictedVec: number[] = [];
+  const actualVec: number[] = [];
+
   for (const domain of CORE_DOMAINS) {
     const predicted = calibration.ratings[domain] ?? 60;
     const actual = coreScores[domain];
+    predictedVec.push(predicted);
+    actualVec.push(actual);
     const diff = actual - predicted;
     totalAbsErr += Math.abs(diff);
     totalSigned += diff;
@@ -739,11 +912,29 @@ export function computeCalibrationHonor(
 
   const meanAbsoluteError = Number((totalAbsErr / CORE_DOMAINS.length).toFixed(1));
   const meanSignedBias = Number((totalSigned / CORE_DOMAINS.length).toFixed(1));
+  const spearmanRho = computeSpearmanRho(predictedVec, actualVec);
+  const hasZeroVariance =
+    new Set(predictedVec).size <= 1 || new Set(actualVec).size <= 1;
+  const flatAccurateForecast = hasZeroVariance && meanAbsoluteError <= 10;
+  const selfInsightLabel = flatAccurateForecast
+    ? "Balanced self-read"
+    : spearmanRho >= 0.55
+      ? "Sharp self-ranker"
+      : spearmanRho >= 0.15
+        ? "Moderate self-read"
+        : "Inverted self-image";
 
-  // Proper scoring rule: penalizes BOTH overconfidence and sandbagging equally, plus Top-2 bet bonus
-  const proximityBase = Math.max(0, Math.min(92, 100 - meanAbsoluteError * 2.15));
+  // Proper scoring rule: proximity MAE (70%) + Spearman rank alignment (22%) + Top-2 bet bonus (8%)
+  const proximityComponent = Math.max(0, Math.min(70, (100 - meanAbsoluteError * 2.35) * 0.7));
+  const rankAlignment = flatAccurateForecast
+    ? Math.round(22 * Math.max(0, 1 - meanAbsoluteError / 15))
+    : ((spearmanRho + 1) / 2) * 22;
   const topTwoBonus = topTwoHits === 2 ? 8 : topTwoHits === 1 ? 4 : 0;
-  const accuracyPercent = clamp(Math.round(proximityBase + topTwoBonus), 5, 100);
+  const accuracyPercent = clamp(
+    Math.round(proximityComponent + rankAlignment + topTwoBonus),
+    5,
+    100
+  );
 
   let biasProfile: CalibrationHonorScore["biasProfile"] = "mixed";
   let honorTitle = "Split Self-Image";
@@ -777,6 +968,8 @@ export function computeCalibrationHonor(
     biasProfile,
     honorTitle,
     verdictNote,
+    spearmanRho,
+    selfInsightLabel,
   };
 }
 
@@ -831,6 +1024,7 @@ export function buildStrengthDossier(params: {
 
   const improvementPlan = buildImprovementPlan(coreScores, allWeaknesses, arenaScores);
   const showFits = computeShowFits(coreScores, crossModifiers);
+  const forensics = buildForensicReport(params.trialResults, coreScores, crossModifiers);
   const castDebrief =
     params.aiDebrief?.castDebrief && params.aiDebrief.castDebrief.length > 0
       ? params.aiDebrief.castDebrief
@@ -883,5 +1077,6 @@ export function buildStrengthDossier(params: {
     executiveSummary,
     aiCoachingNote: params.aiDebrief?.aiCoachingNote,
     trialResults: params.trialResults,
+    forensics,
   };
 }

@@ -2,13 +2,18 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
-import { RotateCcw, Trophy } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, RotateCcw, Swords, Trophy } from "lucide-react";
 import { StudioHeader } from "@/components/layout/StudioHeader";
 import { PageBackBar } from "@/components/layout/PageBackBar";
 import { TrialRunner } from "@/components/trials/TrialRunner";
 import { compareToBenchmark } from "@/lib/benchmarks";
 import { createSeasonCast } from "@/lib/cast";
+import {
+  buildArenaDuelUrl,
+  parseChallengeParams,
+  type ChallengeParams,
+} from "@/lib/challenge";
 import { generateSessionSeed } from "@/lib/rng";
 import { loadProfile, recordArenaResult } from "@/lib/storage";
 import { getTrialDefinition } from "@/lib/trials/registry";
@@ -39,11 +44,29 @@ export default function ArenaTrialPage() {
   const [handle, setHandle] = useState("Contestant");
   const [cast, setCast] = useState<CastMember[]>([]);
   const [result, setResult] = useState<TrialResult | null>(null);
+  const [challengeParams, setChallengeParams] = useState<ChallengeParams>({
+    seed: null,
+    challengerHandle: null,
+    challengerScore: null,
+    format: null,
+    focusWeakness: null,
+  });
+  const [duelCopied, setDuelCopied] = useState(false);
   const [recordBadge, setRecordBadge] = useState<RecordBadgeState>({
     kind: "none",
     previousBest: null,
     gain: null,
   });
+
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -54,10 +77,14 @@ export default function ArenaTrialPage() {
     }
     const profile = loadProfile();
     setHandle(profile.handle || "Contestant");
-    const freshSeed = generateSessionSeed("arena");
-    setSeed(freshSeed);
-    setCast(createSeasonCast(freshSeed));
+
+    const parsed = parseChallengeParams(new URLSearchParams(window.location.search));
+    setChallengeParams(parsed);
+    const activeSeed = parsed.seed ?? generateSessionSeed("arena");
+    setSeed(activeSeed);
+    setCast(createSeasonCast(activeSeed));
     setResult(null);
+    setDuelCopied(false);
     setRecordBadge({ kind: "none", previousBest: null, gain: null });
   }, [trialId]);
 
@@ -97,9 +124,41 @@ export default function ArenaTrialPage() {
     const freshSeed = generateSessionSeed("arena");
     setSeed(freshSeed);
     setCast(createSeasonCast(freshSeed));
+    setChallengeParams((prev) => ({
+      ...prev,
+      seed: null,
+      challengerHandle: null,
+      challengerScore: null,
+    }));
     setResult(null);
+    setDuelCopied(false);
     setRecordBadge({ kind: "none", previousBest: null, gain: null });
   }
+
+  async function handleCopyDuelLink() {
+    if (!definition || !result || typeof window === "undefined") return;
+    const duelUrl = buildArenaDuelUrl({
+      origin: window.location.origin,
+      trialId: definition.id,
+      seed: result.seed,
+      handle,
+      score: result.rawScore,
+    });
+    try {
+      await navigator.clipboard.writeText(duelUrl);
+      setDuelCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setDuelCopied(false), 2500);
+    } catch {
+      // Ignore clipboard failures in restricted contexts
+    }
+  }
+
+  const isSeededDuel = Boolean(challengeParams.seed);
+  const challengerName = challengeParams.challengerHandle ?? "Challenger";
+  const targetScore = challengeParams.challengerScore;
 
   return (
     <div className="min-h-screen bg-obsidian text-ink">
@@ -107,6 +166,21 @@ export default function ArenaTrialPage() {
 
       <main className="mx-auto max-w-5xl px-5 py-10 sm:px-8 sm:py-14">
         <PageBackBar fallbackHref="/arena" backLabel="Back to Skill Arena" showHomeLink />
+
+        {isSeededDuel && !result ? (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brass/60 bg-brass-dim px-5 py-3.5 text-sm">
+            <div className="flex items-center gap-2.5">
+              <Swords className="h-4 w-4 text-brass" />
+              <span className="font-semibold text-brass">
+                Head-to-Head Challenge vs {challengerName}
+                {targetScore !== null ? ` (Target: ${targetScore}/100)` : ""}
+              </span>
+            </div>
+            <span className="text-xs text-ink-muted tabular-nums">
+              Locked seed: {challengeParams.seed}
+            </span>
+          </div>
+        ) : null}
 
         {!definition ? (
           <div className="rounded-2xl border border-hairline bg-studio p-8">
@@ -117,6 +191,52 @@ export default function ArenaTrialPage() {
           </div>
         ) : result ? (
           <section className="space-y-8 rounded-2xl border border-hairline bg-studio p-6 sm:p-10">
+            {isSeededDuel && targetScore !== null ? (
+              (() => {
+                const delta = result.rawScore - targetScore;
+                const outcome = delta > 0 ? "win" : delta === 0 ? "tie" : "loss";
+                const bannerStyle =
+                  outcome === "win"
+                    ? "border-verified bg-verified-dim"
+                    : outcome === "tie"
+                      ? "border-brass bg-brass-dim"
+                      : "border-redzone bg-redzone-dim";
+                const titleStyle =
+                  outcome === "win"
+                    ? "text-verified"
+                    : outcome === "tie"
+                      ? "text-brass"
+                      : "text-redzone";
+                const titleText =
+                  outcome === "win"
+                    ? `Duel Won vs ${challengerName} (+${delta} pts)`
+                    : outcome === "tie"
+                      ? `Duel Tied vs ${challengerName} (0 pt delta)`
+                      : `Duel Lost vs ${challengerName} (${delta} pts)`;
+                return (
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-5 py-4 ${bannerStyle}`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Swords className={`h-5 w-5 shrink-0 ${titleStyle}`} />
+                      <div>
+                        <div className={`font-display text-base font-bold ${titleStyle}`}>
+                          {titleText}
+                        </div>
+                        <p className="text-sm text-ink tabular-nums">
+                          Same seed ({challengeParams.seed}): Your {result.rawScore}/100 vs{" "}
+                          {challengerName}&apos;s {targetScore}/100.
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`font-display text-xl font-bold tabular-nums ${titleStyle}`}>
+                      {delta > 0 ? `+${delta}` : delta}
+                    </span>
+                  </div>
+                );
+              })()
+            ) : null}
+
             {recordBadge.kind === "new_record" || recordBadge.kind === "first" ? (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brass bg-brass-dim px-5 py-4">
                 <div className="flex items-center gap-3">
@@ -210,14 +330,34 @@ export default function ArenaTrialPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <button
-                type="button"
-                onClick={replayFreshSeed}
-                className="inline-flex items-center gap-2 rounded-xl bg-brass px-6 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
-              >
-                <RotateCcw className="h-4 w-4" />
-                Replay with fresh seed
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={replayFreshSeed}
+                  className="inline-flex items-center gap-2 rounded-xl bg-brass px-6 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Replay with fresh seed
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDuelLink()}
+                  className="inline-flex items-center gap-2 rounded-xl border border-brass/60 bg-brass-dim px-5 py-3 text-sm font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian"
+                >
+                  {duelCopied ? (
+                    <>
+                      <Check className="h-4 w-4" />
+                      Duel link copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      Copy Duel Link
+                    </>
+                  )}
+                </button>
+              </div>
 
               <Link
                 href="/dossier"
@@ -235,6 +375,7 @@ export default function ArenaTrialPage() {
             mode="arena"
             contestantHandle={handle}
             cast={cast}
+            focusWeakness={challengeParams.focusWeakness}
             onComplete={handleComplete}
           />
         )}

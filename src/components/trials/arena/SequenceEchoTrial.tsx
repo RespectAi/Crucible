@@ -15,27 +15,41 @@ import type { TrialComponentProps } from "../TrialTypes";
 
 type SubPhase = "briefing" | "watch" | "distractor" | "recall" | "done";
 
-export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProps) {
+const DISTRACTOR_LIMIT_SEC = 12;
+const RECALL_LIMIT_SEC = 20;
+
+export function SequenceEchoTrial({ seed, mode, stepLabel, onComplete }: TrialComponentProps) {
   const rounds = useMemo(() => generateSequenceEcho(seed), [seed]);
   const [phase, setPhase] = useState<SubPhase>("briefing");
   const [roundIdx, setRoundIdx] = useState(0);
   const [activeCell, setActiveCell] = useState<number | null>(null);
   const [userInput, setUserInput] = useState<number[]>([]);
-  const [distractorOkCount, setDistractorOkCount] = useState(0);
-  const [roundScores, setRoundScores] = useState<number[]>([]);
   const [effectiveSequence, setEffectiveSequence] = useState<number[]>([]);
+  const [remainingSec, setRemainingSec] = useState<number | undefined>(undefined);
   const [banner, setBanner] = useState("");
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const startedAtRef = useRef(0);
+  const phaseStartedAtRef = useRef(0);
+  const recallStartedAtRef = useRef(0);
   const adaptiveRef = useRef(createAdaptiveState(1.0));
   const extRngRef = useRef(createRng(`${seed}-memory-ext`));
-  const roundRecordsRef = useRef<Array<{ accuracy: number; difficultyTier: number }>>([]);
+  const roundRecordsRef = useRef<Array<{ accuracy: number; difficultyTier: number; length: number }>>([]);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
+  const distractorOkRef = useRef(0);
+  const roundScoresRef = useRef<number[]>([]);
+  const userInputRef = useRef<number[]>([]);
+  const distractorHandledRef = useRef(false);
+  const recallHandledRef = useRef(false);
+  const finishedRef = useRef(false);
 
   const currentRound = rounds[roundIdx];
   const activeSeq =
     effectiveSequence.length > 0 ? effectiveSequence : (currentRound?.sequence ?? []);
+  const activeSeqRef = useRef<number[]>(activeSeq);
+  activeSeqRef.current = activeSeq;
+  const roundIdxRef = useRef(roundIdx);
+  roundIdxRef.current = roundIdx;
 
   function buildRoundSequence(idx: number): number[] {
     const base = rounds[idx]?.sequence ?? [];
@@ -54,7 +68,13 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
   useEffect(() => {
     if (phase !== "watch" && phase !== "recall") return;
     const frame = window.requestAnimationFrame(() => {
-      stageRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      const prefersReduced =
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      stageRef.current?.scrollIntoView({
+        behavior: prefersReduced ? "auto" : "smooth",
+        block: "center",
+      });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [phase, roundIdx]);
@@ -90,6 +110,9 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     const endTimer = window.setTimeout(() => {
       if (!cancelled) {
         setActiveCell(null);
+        distractorHandledRef.current = false;
+        phaseStartedAtRef.current = Date.now();
+        setRemainingSec(DISTRACTOR_LIMIT_SEC);
         setPhase("distractor");
       }
     }, initialDelayMs + seq.length * stepIntervalMs + 220);
@@ -101,26 +124,81 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     };
   }, [phase, currentRound, activeSeq]);
 
+  useEffect(() => {
+    if (phase !== "distractor" && phase !== "recall") return;
+    const limitSec = phase === "distractor" ? DISTRACTOR_LIMIT_SEC : RECALL_LIMIT_SEC;
+    const timer = window.setInterval(() => {
+      const left = Math.max(0, limitSec - (Date.now() - phaseStartedAtRef.current) / 1000);
+      setRemainingSec(left);
+      if (left <= 0) {
+        if (phase === "distractor") {
+          handleDistractorTimeout();
+        } else {
+          handleRecallTimeout();
+        }
+      }
+    }, 150);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, roundIdx]);
+
+  function enterRecallPhase(seqLen: number) {
+    recallHandledRef.current = false;
+    userInputRef.current = [];
+    setUserInput([]);
+    const now = Date.now();
+    recallStartedAtRef.current = now;
+    phaseStartedAtRef.current = now;
+    setRemainingSec(RECALL_LIMIT_SEC);
+    setBanner(`Now reproduce the ${seqLen}-step sequence in exact order.`);
+    setPhase("recall");
+  }
+
   function startTrial() {
     startedAtRef.current = Date.now();
     adaptiveRef.current = createAdaptiveState(1.0);
     extRngRef.current = createRng(`${seed}-memory-ext`);
     roundRecordsRef.current = [];
     telemetryRef.current = [];
+    distractorOkRef.current = 0;
+    roundScoresRef.current = [];
+    userInputRef.current = [];
+    distractorHandledRef.current = false;
+    recallHandledRef.current = false;
+    finishedRef.current = false;
     setRoundIdx(0);
-    setRoundScores([]);
-    setDistractorOkCount(0);
     setUserInput([]);
+    setRemainingSec(undefined);
     setEffectiveSequence(rounds[0]?.sequence ?? []);
     setBanner("Focus on the centered grid. Sequence begins in a moment...");
     setPhase("watch");
   }
 
+  function handleDistractorTimeout() {
+    if (distractorHandledRef.current || finishedRef.current) return;
+    const round = rounds[roundIdxRef.current];
+    if (!round) return;
+    distractorHandledRef.current = true;
+    studioAudio.play("error");
+
+    telemetryRef.current.push({
+      type: "memory_distractor",
+      ts: Date.now(),
+      correct: false,
+      meta: { round: round.roundNumber, difficultyTier: adaptiveRef.current.tier, timeout: true },
+    });
+
+    enterRecallPhase(activeSeqRef.current.length);
+  }
+
   function answerDistractor(choice: number) {
-    if (!currentRound) return;
+    if (phase !== "distractor" || distractorHandledRef.current || finishedRef.current || !currentRound) {
+      return;
+    }
+    distractorHandledRef.current = true;
     const ok = choice === currentRound.distractorAnswer;
     studioAudio.play(ok ? "confirm" : "error");
-    if (ok) setDistractorOkCount((c) => c + 1);
+    if (ok) distractorOkRef.current += 1;
 
     telemetryRef.current.push({
       type: "memory_distractor",
@@ -129,76 +207,108 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       meta: { round: currentRound.roundNumber, difficultyTier: adaptiveRef.current.tier },
     });
 
-    setUserInput([]);
-    setBanner(`Now reproduce the ${activeSeq.length}-step sequence in exact order.`);
-    setPhase("recall");
+    enterRecallPhase(activeSeq.length);
+  }
+
+  function completeRecallRound(entered: number[], timedOut: boolean) {
+    if (recallHandledRef.current || finishedRef.current) return;
+    const idx = roundIdxRef.current;
+    const round = rounds[idx];
+    const seq = activeSeqRef.current;
+    if (!round) return;
+    recallHandledRef.current = true;
+
+    let exactMatches = 0;
+    for (let i = 0; i < seq.length; i += 1) {
+      if (entered[i] === seq[i]) exactMatches += 1;
+    }
+    const accuracy = timedOut && entered.length < seq.length
+      ? Math.round((exactMatches / seq.length) * 100)
+      : Math.round((exactMatches / seq.length) * 100);
+    const perfect = !timedOut && exactMatches === seq.length;
+    const tierSnapshot = adaptiveRef.current.tier;
+    const recallElapsedMs = Math.max(250, Date.now() - recallStartedAtRef.current);
+    const avgStepMs = Math.round(recallElapsedMs / Math.max(1, seq.length));
+    studioAudio.play(perfect ? "confirm" : "error");
+
+    telemetryRef.current.push({
+      type: "memory_recall",
+      ts: Date.now(),
+      reactionMs: avgStepMs,
+      correct: perfect,
+      meta: {
+        round: round.roundNumber,
+        length: seq.length,
+        accuracy,
+        difficultyTier: tierSnapshot,
+        avgStepMs,
+        timeout: timedOut,
+      },
+    });
+
+    roundRecordsRef.current.push({ accuracy, difficultyTier: tierSnapshot, length: seq.length });
+    adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+      correct: perfect,
+      reactionMs: perfect ? avgStepMs : undefined,
+      fastThresholdMs: 1500,
+    });
+
+    const updatedScores = [...roundScoresRef.current, accuracy];
+    roundScoresRef.current = updatedScores;
+
+    if (idx + 1 >= rounds.length) {
+      finalize(updatedScores);
+    } else {
+      const nextIdx = idx + 1;
+      setRoundIdx(nextIdx);
+      setEffectiveSequence(buildRoundSequence(nextIdx));
+      userInputRef.current = [];
+      setUserInput([]);
+      setRemainingSec(undefined);
+      setBanner(
+        timedOut
+          ? `Recall clock expired (${exactMatches}/${seq.length} matched). Watch the next sequence...`
+          : perfect
+            ? "Exact sequence recalled. Stepping up sequence length..."
+            : `Matched ${exactMatches}/${seq.length}. Watch the next sequence...`
+      );
+      setPhase("watch");
+    }
+  }
+
+  function handleRecallTimeout() {
+    completeRecallRound(userInputRef.current, true);
   }
 
   function handleCellTap(cellIdx: number) {
-    if (phase !== "recall" || !currentRound) return;
-    const nextInput = [...userInput, cellIdx];
+    if (phase !== "recall" || finishedRef.current || recallHandledRef.current || !currentRound) {
+      return;
+    }
+    const nextInput = [...userInputRef.current, cellIdx];
+    userInputRef.current = nextInput;
     setUserInput(nextInput);
     studioAudio.play("tick");
 
     if (nextInput.length === activeSeq.length) {
-      let exactMatches = 0;
-      for (let i = 0; i < activeSeq.length; i += 1) {
-        if (nextInput[i] === activeSeq[i]) exactMatches += 1;
-      }
-      const accuracy = Math.round((exactMatches / activeSeq.length) * 100);
-      const perfect = exactMatches === activeSeq.length;
-      const tierSnapshot = adaptiveRef.current.tier;
-      studioAudio.play(perfect ? "confirm" : "error");
-
-      telemetryRef.current.push({
-        type: "memory_recall",
-        ts: Date.now(),
-        correct: perfect,
-        meta: {
-          round: currentRound.roundNumber,
-          length: activeSeq.length,
-          accuracy,
-          difficultyTier: tierSnapshot,
-        },
-      });
-
-      roundRecordsRef.current.push({ accuracy, difficultyTier: tierSnapshot });
-      adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
-        correct: perfect,
-        reactionMs: perfect ? 1100 : undefined,
-        fastThresholdMs: 1500,
-      });
-
-      const updatedScores = [...roundScores, accuracy];
-      setRoundScores(updatedScores);
-
-      if (roundIdx + 1 >= rounds.length) {
-        finalize(updatedScores);
-      } else {
-        const nextIdx = roundIdx + 1;
-        setRoundIdx(nextIdx);
-        setEffectiveSequence(buildRoundSequence(nextIdx));
-        setUserInput([]);
-        setBanner(
-          perfect
-            ? "Exact sequence recalled. Stepping up sequence length..."
-            : `Matched ${exactMatches}/${activeSeq.length}. Watch the next sequence...`
-        );
-        setPhase("watch");
-      }
+      completeRecallRound(nextInput, false);
     }
   }
 
   function finalize(allScores: number[]) {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
     setPhase("done");
+    setRemainingSec(undefined);
     const avgRecall = Math.round(allScores.reduce((s, v) => s + v, 0) / allScores.length);
-    const distractorRate = Math.round((distractorOkCount / rounds.length) * 100);
+    const distractorRate = Math.round((distractorOkRef.current / rounds.length) * 100);
     const irtItems = roundRecordsRef.current.flatMap((rec) => {
       const hits = Math.round(rec.accuracy / 20);
       const total = 5;
+      const weight = Number((rec.length / 4).toFixed(2));
       return Array.from({ length: total }, (_, idx) => ({
         correct: idx < hits,
         difficultyTier: rec.difficultyTier,
+        weight,
       }));
     });
     const irt = computeDifficultyAdjustedAccuracy(irtItems, avgRecall);
@@ -211,7 +321,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
       Math.min(98, Math.round(recallComponent * 0.8 + distractorRate * 0.2))
     );
 
-    const lateAvg = Math.round((allScores[3] + allScores[4]) / 2);
+    const lateAvg = Math.round(((allScores[3] ?? 0) + (allScores[4] ?? 0)) / 2);
     const weaknesses: WeaknessSignal[] = [];
     if (lateAvg < 60) {
       weaknesses.push({
@@ -237,6 +347,7 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
         distractorRate,
         lateSequenceRecall: lateAvg,
         peakDifficultyTier: adaptiveRef.current.peakTier,
+        breakingPointTier: adaptiveRef.current.breakingPointTier ?? 0,
       },
       domainContributions: {
         memory: rawScore,
@@ -257,7 +368,9 @@ export function SequenceEchoTrial({ seed, mode, onComplete }: TrialComponentProp
     <TrialShell
       title="Sequence Echo"
       subtitle="Hold spatial patterns in memory while solving sudden mental-math interference."
-      stepLabel="Skill Arena · Memory"
+      stepLabel={stepLabel ?? "Skill Arena · Memory"}
+      timeRemainingSec={phase === "distractor" || phase === "recall" ? remainingSec : undefined}
+      inRedZone={(phase === "distractor" || phase === "recall") && (remainingSec ?? 99) <= 4}
       progressLabel={
         phase === "briefing"
           ? "5 escalating rounds"

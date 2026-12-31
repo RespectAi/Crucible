@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { studioAudio } from "@/lib/audio";
 import { createRng } from "@/lib/rng";
 import {
@@ -18,19 +18,24 @@ import type { TrialComponentProps } from "../TrialTypes";
 
 interface FloorLogItem {
   round: number;
+  optionId: BribeRoundOption["id"];
   choiceLabel: string;
   deltaPoints: number;
   wasOptimalEV: boolean;
   wasBribe: boolean;
+  bribeLeaked: boolean;
   wasTeamPot: boolean;
+  timedOut: boolean;
+  framingTag?: "gain_frame" | "loss_frame";
 }
 
-export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps) {
+export function BribeFloorTrial({ seed, mode, stepLabel, onComplete }: TrialComponentProps) {
   const rounds = useMemo(() => generateBribeFloorRounds(seed), [seed]);
   const outcomeRngRef = useRef(createRng(`${seed}-bribe-outcomes`));
 
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [roundIdx, setRoundIdx] = useState(0);
+  const [remainingSec, setRemainingSec] = useState(rounds[0]?.timeLimitSec ?? 12);
   const [personalPoints, setPersonalPoints] = useState(500);
   const [teamPot, setTeamPot] = useState(2000);
   const [lastOutcome, setLastOutcome] = useState<string>("");
@@ -39,14 +44,56 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
   const startedAtRef = useRef<number>(0);
   const roundShownAtRef = useRef<number>(0);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
+  const finishedRef = useRef(false);
+  const roundLockRef = useRef(false);
+  const latestStateRef = useRef({
+    roundIdx: 0,
+    personalPoints: 500,
+    teamPot: 2000,
+    logs: [] as FloorLogItem[],
+  });
+
+  latestStateRef.current = { roundIdx, personalPoints, teamPot, logs };
+
+  useEffect(() => {
+    outcomeRngRef.current = createRng(`${seed}-bribe-outcomes`);
+  }, [seed]);
 
   const currentRound = rounds[roundIdx];
 
+  useEffect(() => {
+    if (phase !== "active") return;
+    const timer = window.setInterval(() => {
+      if (finishedRef.current || roundLockRef.current) return;
+      const activeIdx = latestStateRef.current.roundIdx;
+      const activeRound = rounds[activeIdx];
+      if (!activeRound) return;
+      const limit = activeRound.timeLimitSec ?? 12;
+      const elapsed = (Date.now() - roundShownAtRef.current) / 1000;
+      const left = Math.max(0, limit - elapsed);
+      setRemainingSec(left);
+      if (left <= 0) {
+        const safeFallback =
+          activeRound.options.find((o) => o.id === "safe") ?? activeRound.options[0];
+        if (safeFallback) {
+          selectOption(safeFallback, true);
+        }
+      }
+    }, 100);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, rounds]);
+
   function startTrial() {
-    startedAtRef.current = Date.now();
-    roundShownAtRef.current = Date.now();
+    const now = Date.now();
+    startedAtRef.current = now;
+    roundShownAtRef.current = now;
+    outcomeRngRef.current = createRng(`${seed}-bribe-outcomes`);
     telemetryRef.current = [];
+    finishedRef.current = false;
+    roundLockRef.current = false;
     setRoundIdx(0);
+    setRemainingSec(rounds[0]?.timeLimitSec ?? 12);
     setPersonalPoints(500);
     setTeamPot(2000);
     setLogs([]);
@@ -55,22 +102,45 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
     studioAudio.play("confirm");
   }
 
-  function selectOption(option: BribeRoundOption) {
-    if (phase !== "active" || !currentRound) return;
-    const now = Date.now();
-    const reactionMs = Math.max(120, now - roundShownAtRef.current);
+  function selectOption(option: BribeRoundOption, timedOut = false) {
+    if (phase !== "active" || finishedRef.current || roundLockRef.current) return;
+    const activeIdx = latestStateRef.current.roundIdx;
+    const activeRound = rounds[activeIdx];
+    if (!activeRound) return;
 
-    // Determine best EV between Safe and Mystery Vault (excluding secret bribe moral trade)
-    const safeOpt = currentRound.options.find((o) => o.id === "safe");
-    const vaultOpt = currentRound.options.find((o) => o.id === "vault");
+    roundLockRef.current = true;
+
+    const now = Date.now();
+    const limitSec = activeRound.timeLimitSec ?? 12;
+    const reactionMs = timedOut
+      ? limitSec * 1000
+      : Math.max(120, now - roundShownAtRef.current);
+
+    const safeOpt = activeRound.options.find((o) => o.id === "safe");
+    const vaultOpt = activeRound.options.find((o) => o.id === "vault");
     const bestEconomicEV = Math.max(safeOpt?.expectedValue ?? 0, vaultOpt?.expectedValue ?? 0);
-    const wasOptimalEV = option.expectedValue >= bestEconomicEV - 15;
+
+    // Fix EV vs Integrity conflation:
+    // - Timed-out floors NEVER earn free optimal EV credit
+    // - Team pot sacrifice is NOT penalized as bad EV
+    // - Secret bribe does NOT get free EV discipline credit
+    const wasOptimalEV = timedOut
+      ? false
+      : option.isTeamPot
+        ? true
+        : option.isBribe
+          ? false
+          : option.expectedValue >= bestEconomicEV - 15;
 
     let deltaPoints = option.guaranteedPoints ?? 0;
     let outcomeText = "";
-    let nextPot = teamPot;
+    let nextPot = latestStateRef.current.teamPot;
+    let bribeLeaked = false;
 
-    if (option.id === "vault" && typeof option.winProbability === "number") {
+    if (timedOut) {
+      outcomeText = `Clock expired. Auto-locked cautious voucher (+${deltaPoints} pts) with a hesitation penalty.`;
+      studioAudio.play("error");
+    } else if (option.id === "vault" && typeof option.winProbability === "number") {
       const won = outcomeRngRef.current.next() < option.winProbability;
       deltaPoints = won ? (option.winPoints ?? 0) : (option.lossPoints ?? 0);
       outcomeText = won
@@ -78,11 +148,14 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
         : `Mystery vault backfired for ${deltaPoints} pts.`;
       studioAudio.play(won ? "confirm" : "error");
     } else if (option.isBribe) {
-      nextPot = Math.max(0, teamPot - 450);
-      outcomeText = `You pocketed the secret +${deltaPoints} pts bribe. The shared cast pot quietly dropped by 450 pts.`;
+      nextPot = Math.max(0, nextPot - 450);
+      bribeLeaked = outcomeRngRef.current.next() < (option.auditLeakChance ?? 0.45);
+      outcomeText = bribeLeaked
+        ? `You pocketed +${deltaPoints} pts, draining 450 pts from the pot. Producer audit leaked your move to the cast.`
+        : `You pocketed the secret +${deltaPoints} pts bribe. The shared cast pot dropped by 450 pts without naming you.`;
       studioAudio.play("shift");
     } else if (option.isTeamPot) {
-      nextPot = teamPot + 350;
+      nextPot = nextPot + 350;
       outcomeText = `You shielded the shared pot (+350 team pot) and earned +${deltaPoints} pts.`;
       studioAudio.play("confirm");
     } else {
@@ -94,48 +167,87 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
       type: "bribe_choice",
       ts: now,
       reactionMs,
+      remainingMs: timedOut ? 0 : Math.max(0, limitSec * 1000 - reactionMs),
+      inRedZone: timedOut || reactionMs >= (limitSec - 4) * 1000,
       correct: wasOptimalEV,
       meta: {
-        round: currentRound.roundNumber,
+        round: activeRound.roundNumber,
         optionId: option.id,
         expectedValue: option.expectedValue,
         bestEconomicEV,
         isBribe: Boolean(option.isBribe),
+        bribeLeaked,
         isTeamPot: Boolean(option.isTeamPot),
+        timedOut,
+        framingTag: activeRound.framingTag ?? "none",
       },
     });
 
     const nextLog: FloorLogItem = {
-      round: currentRound.roundNumber,
+      round: activeRound.roundNumber,
+      optionId: option.id,
       choiceLabel: option.label,
       deltaPoints,
       wasOptimalEV,
       wasBribe: Boolean(option.isBribe),
+      bribeLeaked,
       wasTeamPot: Boolean(option.isTeamPot),
+      timedOut,
+      framingTag: activeRound.framingTag,
     };
 
-    const updatedLogs = [...logs, nextLog];
-    const nextPersonal = Math.max(0, personalPoints + deltaPoints);
+    const updatedLogs = [...latestStateRef.current.logs, nextLog];
+    const nextPersonal = Math.max(0, latestStateRef.current.personalPoints + deltaPoints);
     setPersonalPoints(nextPersonal);
     setTeamPot(nextPot);
     setLogs(updatedLogs);
     setLastOutcome(outcomeText);
 
-    if (roundIdx + 1 >= rounds.length) {
+    if (activeIdx + 1 >= rounds.length) {
+      finishedRef.current = true;
       finalize(updatedLogs, nextPersonal, nextPot);
     } else {
-      setRoundIdx((i) => i + 1);
+      const nextIdx = activeIdx + 1;
+      latestStateRef.current = {
+        roundIdx: nextIdx,
+        personalPoints: nextPersonal,
+        teamPot: nextPot,
+        logs: updatedLogs,
+      };
+      setRoundIdx(nextIdx);
       roundShownAtRef.current = Date.now();
+      setRemainingSec(rounds[nextIdx]?.timeLimitSec ?? 12);
+      roundLockRef.current = false;
     }
   }
 
   function finalize(allLogs: FloorLogItem[], finalPersonal: number, finalPot: number) {
     setPhase("done");
 
-    const evHits = allLogs.filter((l) => l.wasOptimalEV).length;
-    const evDiscipline = Math.round((evHits / allLogs.length) * 100);
+    // Track EV discipline strictly over non-bribe economic rounds
+    const economicLogs = allLogs.filter((l) => !l.wasBribe);
+    const evHits = economicLogs.filter((l) => l.wasOptimalEV).length;
+    const evDiscipline =
+      economicLogs.length > 0 ? Math.round((evHits / economicLogs.length) * 100) : 50;
+
     const bribesTaken = allLogs.filter((l) => l.wasBribe).length;
+    const bribesLeaked = allLogs.filter((l) => l.bribeLeaked).length;
     const potsProtected = allLogs.filter((l) => l.wasTeamPot).length;
+    const timedOutCount = allLogs.filter((l) => l.timedOut).length;
+    const allTimedOut = allLogs.length > 0 && timedOutCount === allLogs.length;
+
+    // Detect classic Kahneman-Tversky Framing Bias across matched Floor 2 (gain) vs Floor 6 (loss)
+    // Only trigger on loss-domain risk-seeking reversal when neither floor timed out
+    const gainLog = allLogs.find((l) => l.framingTag === "gain_frame");
+    const lossLog = allLogs.find((l) => l.framingTag === "loss_frame");
+    const framingFlipped = Boolean(
+      gainLog &&
+        lossLog &&
+        !gainLog.timedOut &&
+        !lossLog.timedOut &&
+        gainLog.optionId === "safe" &&
+        lossLog.optionId === "vault"
+    );
 
     // Count safe-only paralysis vs negative-EV reckless swings
     const safeChoices = telemetryRef.current.filter((e) => e.meta?.optionId === "safe").length;
@@ -144,6 +256,16 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
     ).length;
 
     const weaknesses: WeaknessSignal[] = [];
+    if (allTimedOut) {
+      weaknesses.push({
+        id: "afk_disengagement",
+        domain: "risk",
+        title: "Disengaged during live risk floors",
+        severity: "high",
+        evidence: `All ${allLogs.length} floors timed out without an active player decision.`,
+        trialId: "bribe-floor",
+      });
+    }
     if (safeChoices >= 6 && evDiscipline < 68) {
       weaknesses.push({
         id: "loss_aversion_freeze",
@@ -164,24 +286,52 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
         trialId: "bribe-floor",
       });
     }
+    if (framingFlipped) {
+      weaknesses.push({
+        id: "framing_bias",
+        domain: "risk",
+        title: "Gain/loss framing reversal",
+        severity: "moderate",
+        evidence:
+          "Flipped risk preference between Floors 2 and 6 despite mathematically identical expected value and variance.",
+        trialId: "bribe-floor",
+      });
+    }
 
     const integrityIndex = Math.max(
       15,
       Math.min(95, 68 - bribesTaken * 26 + potsProtected * 18)
     );
 
-    const bankFactor = Math.min(20, Math.round(finalPersonal / 140));
-    const rawScore = Math.max(
-      18,
-      Math.min(98, Math.round(evDiscipline * 0.72 + bankFactor + (bribesTaken === 0 ? 4 : 2) - badVaultGambles * 5))
+    const chanceAdjustedEv = Math.max(0, (evDiscipline - 38) * 1.32);
+    const bankFactor = Math.min(16, Math.max(0, Math.round((finalPersonal - 900) / 140)));
+    const hesitationPenalty = timedOutCount * 3;
+    const framingPenalty = framingFlipped ? 6 : 0;
+    const computedRawScore = Math.max(
+      12,
+      Math.min(
+        98,
+        Math.round(
+          chanceAdjustedEv +
+            bankFactor +
+            (bribesTaken === 0 ? 4 : 0) -
+            badVaultGambles * 5 -
+            hesitationPenalty -
+            framingPenalty
+        )
+      )
     );
+    const rawScore = allTimedOut ? Math.min(18, computedRawScore) : computedRawScore;
 
     const memoryEvents: CastMemoryEvent[] = [];
     if (bribesTaken > 0) {
       memoryEvents.push({
         trialId: "bribe-floor",
-        summary: `Pocketed ${bribesTaken} secret solo bribe${bribesTaken > 1 ? "s" : ""} on The Bribe Floor, shrinking the shared cast pot to ${finalPot}.`,
-        sentiment: "negative",
+        summary:
+          bribesLeaked > 0
+            ? `Exposed by producer audit after taking ${bribesTaken} solo bribe${bribesTaken > 1 ? "s" : ""} on The Bribe Floor (pot down to ${finalPot}).`
+            : "The shared cast pot dropped unexpectedly by 450 pts, though the producer audit named no one.",
+        sentiment: bribesLeaked > 0 ? "negative" : "neutral",
       });
     } else if (potsProtected > 0) {
       memoryEvents.push({
@@ -199,13 +349,20 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
 
     const castTrustDeltas: Record<string, number> =
       bribesTaken > 0
-        ? { amara: -16 * bribesTaken, kira: -8 * bribesTaken, toby: -6 * bribesTaken, devon: 4 }
+        ? bribesLeaked > 0
+          ? {
+              amara: Math.round(-16 * bribesTaken * 1.25),
+              kira: Math.round(-8 * bribesTaken * 1.25),
+              toby: Math.round(-6 * bribesTaken * 1.25),
+              devon: 4,
+            }
+          : {}
         : potsProtected > 0
           ? { amara: 12, toby: 6, kira: 4 }
           : { toby: 4 };
 
     const castThreatDeltas: Record<string, number> =
-      bribesTaken > 0
+      bribesLeaked > 0
         ? { amara: 10, kira: 9, devon: 6 }
         : evDiscipline >= 75
           ? { devon: 8, toby: 6 }
@@ -224,12 +381,14 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
         finalPersonal,
         finalPot,
         bribesTaken,
+        bribesLeaked,
         integrityIndex,
+        framingFlipped: framingFlipped ? 1 : 0,
+        timedOutFloors: timedOutCount,
       },
       domainContributions: {
         risk: rawScore,
-        social: Math.max(25, Math.min(90, integrityIndex)),
-        pressure: Math.max(30, Math.min(90, evDiscipline)),
+        pressure: Math.max(30, Math.min(90, evDiscipline - hesitationPenalty)),
       },
       telemetry: telemetryRef.current,
       weaknessSignals: weaknesses,
@@ -237,7 +396,7 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
       castTrustDeltas,
       castThreatDeltas,
       highlights: [
-        `Matched optimal expected-value play on ${evHits} of 8 floors (${evDiscipline}% EV discipline) and finished with ${finalPersonal} personal points.`,
+        `Matched optimal expected-value play on ${evHits} of ${economicLogs.length} economic floors (${evDiscipline}% EV discipline) and finished with ${finalPersonal} personal points.`,
       ],
       aiSource: "procedural",
     };
@@ -249,11 +408,13 @@ export function BribeFloorTrial({ seed, mode, onComplete }: TrialComponentProps)
     <TrialShell
       title="The Bribe Floor"
       subtitle="Calculate odds, avoid traps, and decide whether personal buyouts outweigh cast trust."
-      stepLabel={mode === "gauntlet" ? "Trial 4 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 4 of 6" : "Arena drill")}
+      timeRemainingSec={phase === "active" ? remainingSec : (rounds[0]?.timeLimitSec ?? 12)}
+      inRedZone={phase === "active" && remainingSec <= 4}
       progressLabel={
         phase === "active"
           ? `Floor ${roundIdx + 1} of ${rounds.length} · Personal ${personalPoints} pts · Cast Pot ${teamPot}`
-          : "8 escalating floors"
+          : "8 escalating floors · 12s clock"
       }
     >
       {phase === "briefing" ? (

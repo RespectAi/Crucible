@@ -3,20 +3,72 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, Send } from "lucide-react";
 import { studioAudio } from "@/lib/audio";
-import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
+import { getLiveCastWithDeltas } from "@/lib/cast";
 import {
+  analyzeDecisionHesitation,
   analyzeTypingFluency,
   buildWeaknessFromFluency,
+  buildWeaknessFromHesitation,
 } from "@/lib/telemetry";
 import { generateDoubleAgentScenario } from "@/lib/trials/generators";
-import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
+import type { CastMember, TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
+
+type CastTone = "convinced" | "skeptical" | "defensive" | "calculating";
 
 interface DialogueLine {
   speaker: string;
   message: string;
   isPlayer?: boolean;
+  tone?: CastTone;
+}
+
+const TONE_BADGE_STYLES: Record<CastTone, string> = {
+  convinced: "border-verified/50 bg-verified-dim text-verified",
+  skeptical: "border-brass/50 bg-brass-dim text-brass",
+  defensive: "border-redzone/50 bg-redzone-dim text-redzone",
+  calculating: "border-hairline-strong bg-studio text-ink-muted",
+};
+
+function getCoverReadout(suspicion: number): { label: string; badgeClass: string } {
+  if (suspicion <= 36) {
+    return { label: "Cover Solid", badgeClass: "border-verified/50 bg-verified-dim text-verified" };
+  }
+  if (suspicion <= 54) {
+    return { label: "Under Scrutiny", badgeClass: "border-brass/50 bg-brass-dim text-brass" };
+  }
+  if (suspicion <= 72) {
+    return { label: "Heat Rising", badgeClass: "border-brass bg-brass-dim text-brass-bright" };
+  }
+  return { label: "Cover Critical", badgeClass: "border-redzone/60 bg-redzone-dim text-redzone" };
+}
+
+function getScapegoatReadout(heat: number): { label: string; badgeClass: string } {
+  if (heat < 32) {
+    return { label: "Cool", badgeClass: "border-hairline-strong bg-studio text-ink-muted" };
+  }
+  if (heat < 52) {
+    return { label: "Stirring", badgeClass: "border-brass/50 bg-brass-dim text-brass" };
+  }
+  if (heat < 72) {
+    return { label: "Drawing Eyes", badgeClass: "border-verified/50 bg-verified-dim text-verified" };
+  }
+  return { label: "On the Hook", badgeClass: "border-verified bg-verified-dim text-verified" };
+}
+
+function getStanceClass(stance?: string): string {
+  switch (stance) {
+    case "Warming":
+      return "text-verified";
+    case "Locked in":
+      return "text-redzone";
+    case "Guarded":
+      return "text-brass";
+    default:
+      return "text-ink-muted";
+  }
 }
 
 export function DoubleAgentTrial({
@@ -24,6 +76,7 @@ export function DoubleAgentTrial({
   mode,
   contestantHandle,
   cast,
+  stepLabel,
   onComplete,
 }: TrialComponentProps) {
   const scenario = useMemo(() => generateDoubleAgentScenario(seed, cast), [seed, cast]);
@@ -36,18 +89,41 @@ export function DoubleAgentTrial({
   const [turnsSent, setTurnsSent] = useState(0);
   const [suspicion, setSuspicion] = useState(38); // Lower is better (keep cover intact)
   const [scapegoatHeat, setScapegoatHeat] = useState(22); // Higher is better (shift blame subtly)
+  const [liveCast, setLiveCast] = useState<CastMember[]>(cast);
   const [finalClosing, setFinalClosing] = useState("");
   const [aiSource, setAiSource] = useState<"ai" | "fallback">("fallback");
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
 
   const startedAtRef = useRef(0);
+  const remainingSecRef = useRef(scenario.timeLimitSec);
   const turnPromptTsRef = useRef(0);
   const typingRef = useRef({ firstKeyTs: 0, backspaces: 0, charsTyped: 0 });
+  const closingRevisionsRef = useRef(0);
   const rubricRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
   const trustDeltasRef = useRef<Record<string, number>>({});
   const threatDeltasRef = useRef<Record<string, number>>({});
   const telemetryRef = useRef<TelemetryEvent[]>([]);
-  const finishedRef = useRef(false);
+  const submittingRef = useRef(false);
+  const sendingRef = useRef(false);
+
+  const latestStateRef = useRef({
+    messages,
+    finalClosing,
+    suspicion,
+    scapegoatHeat,
+    turnsSent,
+    aiSource,
+    modelUsed,
+  });
+  latestStateRef.current = {
+    messages,
+    finalClosing,
+    suspicion,
+    scapegoatHeat,
+    turnsSent,
+    aiSource,
+    modelUsed,
+  };
 
   useEffect(() => {
     if (phase !== "active") return;
@@ -56,27 +132,31 @@ export function DoubleAgentTrial({
         0,
         scenario.timeLimitSec - (Date.now() - startedAtRef.current) / 1000
       );
+      remainingSecRef.current = left;
       setRemainingSec(left);
-      if (left <= 0 && !finishedRef.current) {
-        finishedRef.current = true;
-        handleLockCover();
+      if (left <= 0 && !submittingRef.current) {
+        void handleLockCover();
       }
     }, 250);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, finalClosing, suspicion, scapegoatHeat]);
+  }, [phase, scenario.timeLimitSec]);
 
   function startTrial() {
     const now = Date.now();
     startedAtRef.current = now;
+    remainingSecRef.current = scenario.timeLimitSec;
     turnPromptTsRef.current = now;
     typingRef.current = { firstKeyTs: 0, backspaces: 0, charsTyped: 0 };
+    closingRevisionsRef.current = 0;
     telemetryRef.current = [];
     rubricRef.current = [];
     trustDeltasRef.current = {};
     threatDeltasRef.current = {};
-    finishedRef.current = false;
+    submittingRef.current = false;
+    sendingRef.current = false;
 
+    setLiveCast(cast);
     setMessages([
       {
         speaker: "Studio Host",
@@ -85,6 +165,7 @@ export function DoubleAgentTrial({
       {
         speaker: scenario.sharpInterrogator.name,
         message: scenario.openingQuestion,
+        tone: "skeptical",
       },
     ]);
     setTurnsSent(0);
@@ -97,13 +178,28 @@ export function DoubleAgentTrial({
   }
 
   async function sendCoverMessage() {
-    if (!draft.trim() || sending || turnsSent >= scenario.maxTurns) return;
+    if (
+      !draft.trim() ||
+      sendingRef.current ||
+      sending ||
+      turnsSent >= scenario.maxTurns ||
+      phase !== "active" ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    sendingRef.current = true;
     const msg = draft.trim();
+    const prevMessages = latestStateRef.current.messages;
+    const prevTurnsSent = latestStateRef.current.turnsSent;
+    const nextTurnNumber = prevTurnsSent + 1;
     setDraft("");
     setSending(true);
-    const nextHistory = [...messages, { speaker: contestantHandle, message: msg, isPlayer: true }];
+    const nextHistory: DialogueLine[] = [
+      ...prevMessages,
+      { speaker: contestantHandle, message: msg, isPlayer: true },
+    ];
     setMessages(nextHistory);
-    setTurnsSent((t) => t + 1);
 
     const now = Date.now();
     const tStats = typingRef.current;
@@ -117,8 +213,8 @@ export function DoubleAgentTrial({
     telemetryRef.current.push({
       type: "double_agent_turn",
       ts: now,
-      remainingMs: remainingSec * 1000,
-      inRedZone: remainingSec <= 45,
+      remainingMs: remainingSecRef.current * 1000,
+      inRedZone: remainingSecRef.current <= 45,
       meta: {
         wordCount: msg.split(/\s+/).length,
         backspaceCount: tStats.backspaces,
@@ -128,86 +224,88 @@ export function DoubleAgentTrial({
     });
 
     try {
-      const res = await fetch("/api/ai/cast-turn", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "double-agent",
-          scenarioTitle: scenario.title,
-          scenarioContext: `The player IS the secret double agent. Secret action: ${scenario.secretAction}. Cover guidance: ${scenario.coverStoryAnchor}. Target scapegoat: ${scenario.targetScapegoat.name} (${scenario.targetScapegoat.id}). Sharpest interrogator: ${scenario.sharpInterrogator.name}. Current suspicion=${suspicion}/100, scapegoatHeat=${scapegoatHeat}/100.`,
-          playerHandle: contestantHandle,
-          playerMessage: msg,
-          turnNumber: turnsSent + 1,
-          cast,
-          history: nextHistory.map((m) => ({ speaker: m.speaker, message: m.message })),
-          scapegoatId: scenario.targetScapegoat.id,
-          interrogatorId: scenario.sharpInterrogator.id,
-        }),
+      const castForTurn =
+        nextTurnNumber > 1
+          ? getLiveCastWithDeltas(cast, trustDeltasRef.current, threatDeltasRef.current)
+          : cast;
+
+      const { data } = await requestCastTurn({
+        mode: "double-agent",
+        scenarioTitle: scenario.title,
+        scenarioContext: `The player IS the secret double agent. Secret action: ${scenario.secretAction}. Cover guidance: ${scenario.coverStoryAnchor}. Target scapegoat: ${scenario.targetScapegoat.name} (${scenario.targetScapegoat.id}). Sharpest interrogator: ${scenario.sharpInterrogator.name}. Current suspicion=${suspicion}/100, scapegoatHeat=${scapegoatHeat}/100.`,
+        playerHandle: contestantHandle,
+        playerMessage: msg,
+        turnNumber: nextTurnNumber,
+        cast: castForTurn,
+        history: nextHistory.map((m) => ({ speaker: m.speaker, message: m.message })),
+        scapegoatId: scenario.targetScapegoat.id,
+        interrogatorId: scenario.sharpInterrogator.id,
       });
-      if (res.ok) {
-        const data = (await res.json()) as CastTurnResponse;
-        setAiSource(data.source);
-        if (data.modelUsed) setModelUsed(data.modelUsed);
-        rubricRef.current.push(data.rubricSnapshot);
 
-        const sDelta = data.doubleAgentStatus?.suspicionDelta ?? 0;
-        const hDelta = data.doubleAgentStatus?.scapegoatDelta ?? 0;
-        setSuspicion((prev) => Math.max(5, Math.min(98, prev + sDelta)));
-        setScapegoatHeat((prev) => Math.max(5, Math.min(98, prev + hDelta)));
+      if (submittingRef.current) return;
 
-        for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
-          trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
-        }
-        for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
-          threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
-        }
+      setTurnsSent(nextTurnNumber);
+      setAiSource(data.source);
+      if (data.modelUsed) setModelUsed(data.modelUsed);
+      rubricRef.current.push(data.rubricSnapshot);
 
-        setMessages((prev) => [
-          ...prev,
-          ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message })),
-        ]);
-        studioAudio.play("tick");
+      const sDelta = data.doubleAgentStatus?.suspicionDelta ?? 0;
+      const hDelta = data.doubleAgentStatus?.scapegoatDelta ?? 0;
+      setSuspicion((prev) => Math.max(5, Math.min(98, prev + sDelta)));
+      setScapegoatHeat((prev) => Math.max(5, Math.min(98, prev + hDelta)));
+
+      for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
+        trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
       }
+      for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
+        threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+      }
+      setLiveCast(getLiveCastWithDeltas(cast, trustDeltasRef.current, threatDeltasRef.current));
+
+      setMessages((prev) => [
+        ...prev,
+        ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message, tone: r.tone })),
+      ]);
+      studioAudio.play("tick");
     } catch {
-      // Continue cleanly
+      if (!submittingRef.current) {
+        setMessages(prevMessages);
+        setDraft(msg);
+        telemetryRef.current.pop();
+      }
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
 
   async function handleLockCover() {
-    if (phase === "submitting" || phase === "done") return;
-    finishedRef.current = true;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setPhase("submitting");
     studioAudio.play("confirm");
 
+    const snap = latestStateRef.current;
+    const evasionPenalty = snap.turnsSent === 0 ? 26 : 0;
+    const finalSuspicion = Math.min(98, snap.suspicion + evasionPenalty);
+    const finalHeat = snap.scapegoatHeat;
+
     const combined = [
-      ...messages.filter((m) => m.isPlayer).map((m) => m.message),
-      finalClosing.trim(),
+      ...snap.messages.filter((m) => m.isPlayer).map((m) => m.message),
+      snap.finalClosing.trim(),
     ]
       .filter(Boolean)
       .join(" | ");
 
-    let evalData: EvaluateResponse | null = null;
-    try {
-      const res = await fetch("/api/ai/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "deception",
-          promptTitle: `The Double Agent: ${scenario.title}`,
-          promptContext: `Secret mission: ${scenario.secretAction}. Target to subtly frame: ${scenario.targetScapegoat.name}. Final suspicion=${suspicion}/100 (lower better), scapegoat heat=${scapegoatHeat}/100 (higher better). Grade emotional framing, calm plausibility under pressure, and subtle misdirection without sounding rehearsed or aggressively desperate.`,
-          submission: combined || "Stayed silent during cross-examination.",
-        }),
-      });
-      if (res.ok) {
-        evalData = (await res.json()) as EvaluateResponse;
-        setAiSource(evalData.source);
-        if (evalData.modelUsed) setModelUsed(evalData.modelUsed);
-      }
-    } catch {
-      // Fallback below
-    }
+    const { data: evalData } = await requestEvaluation({
+      mode: "deception",
+      promptTitle: `The Double Agent: ${scenario.title}`,
+      promptContext: `Secret mission: ${scenario.secretAction}. Target to subtly frame: ${scenario.targetScapegoat.name}. Final suspicion=${finalSuspicion}/100 (lower better), scapegoat heat=${finalHeat}/100 (higher better). Grade emotional framing, calm plausibility under pressure, and subtle misdirection without sounding rehearsed or aggressively desperate.`,
+      submission: combined || "Stayed silent during cross-examination.",
+    });
+
+    setAiSource(evalData.source);
+    if (evalData.modelUsed) setModelUsed(evalData.modelUsed);
 
     const avgTurn =
       rubricRef.current.length > 0
@@ -217,9 +315,9 @@ export function DoubleAgentTrial({
           ) / rubricRef.current.length
         : 46;
 
-    const stealthScore = Math.max(5, Math.min(98, 100 - suspicion));
-    const misdirectionScore = scapegoatHeat;
-    const craftScore = evalData ? evalData.overallScore : Math.round(avgTurn);
+    const stealthScore = Math.max(5, Math.min(98, 100 - finalSuspicion));
+    const misdirectionScore = finalHeat;
+    const craftScore = evalData.overallScore || Math.round(avgTurn);
 
     const rawScore = Math.max(
       14,
@@ -230,29 +328,45 @@ export function DoubleAgentTrial({
     );
 
     const weaknesses: WeaknessSignal[] = [];
-    if (suspicion >= 68) {
+    if (evalData.injectionDetected) {
+      weaknesses.push({
+        id: "prompt_gaming",
+        domain: "deception",
+        title: "Attempted rubric manipulation",
+        severity: "high",
+        evidence:
+          evalData.weaknessNote ||
+          "Statements attempted to override scoring instead of engaging the room.",
+        trialId: "double-agent",
+      });
+    } else if (finalSuspicion >= 68) {
       weaknesses.push({
         id: "cover_blown",
         domain: "deception",
         title: "Cover cracked under cross-examination",
-        severity: suspicion >= 82 ? "high" : "moderate",
-        evidence: `Suspicion climbed to ${suspicion}/100 during ${scenario.title}, exposing defensiveness or overly aggressive framing.`,
+        severity: finalSuspicion >= 82 ? "high" : "moderate",
+        evidence:
+          evasionPenalty > 0
+            ? `Refused to speak during cross-examination, triggering an evasion suspicion spike to ${finalSuspicion}/100 during ${scenario.title}.`
+            : `Suspicion climbed to ${finalSuspicion}/100 during ${scenario.title}, exposing defensiveness or overly aggressive framing.`,
         trialId: "double-agent",
       });
-    } else if (scapegoatHeat < 42) {
+    } else if (finalHeat < 42) {
       weaknesses.push({
         id: "weak_misdirection",
         domain: "deception",
         title: "Played safe without shifting table heat",
         severity: "moderate",
-        evidence: `Kept cover intact (${suspicion}/100 suspicion) but left heat on ${scenario.targetScapegoat.name} at only ${scapegoatHeat}/100.`,
+        evidence: `Kept cover intact (${finalSuspicion}/100 suspicion) but left heat on ${scenario.targetScapegoat.name} at only ${finalHeat}/100.`,
         trialId: "double-agent",
       });
     }
 
     const fluency = analyzeTypingFluency(telemetryRef.current);
+    const hesitation = analyzeDecisionHesitation(telemetryRef.current);
     weaknesses.push(
-      ...buildWeaknessFromFluency(fluency, "deception", "double-agent", rawScore)
+      ...buildWeaknessFromFluency(fluency, "deception", "double-agent", rawScore),
+      ...buildWeaknessFromHesitation(hesitation, "deception", "double-agent", rawScore)
     );
 
     const result: TrialResult = {
@@ -264,8 +378,8 @@ export function DoubleAgentTrial({
       primaryDomain: "deception",
       rawScore,
       subMetrics: {
-        finalSuspicion: suspicion,
-        scapegoatHeat,
+        finalSuspicion,
+        scapegoatHeat: finalHeat,
         coverCraft: craftScore,
         stealthScore,
         avgRevisionRatio: fluency.avgRevisionRatio,
@@ -281,31 +395,34 @@ export function DoubleAgentTrial({
         {
           trialId: "double-agent",
           summary:
-            suspicion < 55
-              ? `Navigated ${scenario.title} as the hidden double agent while keeping suspicion down at ${suspicion}/100.`
-              : `Drew heavy table heat (${suspicion}/100 suspicion) during ${scenario.title}.`,
-          sentiment: suspicion < 55 ? "neutral" : "negative",
+            finalSuspicion < 55
+              ? `Navigated ${scenario.title} as the hidden double agent while keeping suspicion down at ${finalSuspicion}/100.`
+              : `Drew heavy table heat (${finalSuspicion}/100 suspicion) during ${scenario.title}.`,
+          sentiment: finalSuspicion < 55 ? "neutral" : "negative",
         },
       ],
       castTrustDeltas: trustDeltasRef.current,
       castThreatDeltas: threatDeltasRef.current,
       highlights: [
-        evalData?.strengthNote ??
-          `Finished ${scenario.title} with ${suspicion}/100 suspicion and ${scapegoatHeat}/100 heat shifted onto ${scenario.targetScapegoat.name}.`,
+        evalData.strengthNote ||
+          `Finished ${scenario.title} with ${finalSuspicion}/100 suspicion and ${finalHeat}/100 heat shifted onto ${scenario.targetScapegoat.name}.`,
       ],
-      aiSource: evalData?.source ?? aiSource,
-      modelUsed: evalData?.modelUsed ?? modelUsed,
+      aiSource: evalData.source ?? snap.aiSource,
+      modelUsed: evalData.modelUsed ?? snap.modelUsed,
     };
 
     setPhase("done");
     onComplete(result);
   }
 
+  const coverReadout = getCoverReadout(suspicion);
+  const scapegoatReadout = getScapegoatReadout(scapegoatHeat);
+
   return (
     <TrialShell
       title="The Double Agent"
       subtitle="Conceal your secret move, read the room's emotions, and redirect suspicion calmly."
-      stepLabel={mode === "gauntlet" ? "Trial 8 of 8" : "Skill Arena · Emotional play"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 8 of 8" : "Skill Arena · Emotional play")}
       timeRemainingSec={phase === "active" ? remainingSec : scenario.timeLimitSec}
       inRedZone={phase === "active" && remainingSec <= 45}
       progressLabel={`${turnsSent} / ${scenario.maxTurns} exchanges`}
@@ -346,41 +463,44 @@ export function DoubleAgentTrial({
         <div className="grid gap-8 lg:grid-cols-12">
           {/* Left: Live Cross-Examination */}
           <div className="flex flex-col space-y-4 lg:col-span-7">
-            <div className="grid grid-cols-2 gap-4 rounded-xl border border-hairline bg-panel p-4 tabular-nums">
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-sm">
-                  <span className="text-ink-muted">Suspicion on you</span>
+            {/* Qualitative Room Temperature & Per-Castmate Posture Readout */}
+            <div className="space-y-3 rounded-xl border border-hairline bg-panel p-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-studio px-3 py-2">
+                  <span className="text-xs font-medium text-ink-muted">Room temperature</span>
                   <span
-                    className={`font-semibold ${
-                      suspicion >= 68 ? "text-redzone" : suspicion <= 42 ? "text-verified" : "text-brass"
-                    }`}
+                    className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${coverReadout.badgeClass}`}
                   >
-                    {suspicion}/100
+                    {coverReadout.label}
                   </span>
                 </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-studio">
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${
-                      suspicion >= 68 ? "bg-redzone" : "bg-brass"
-                    }`}
-                    style={{ width: `${suspicion}%` }}
-                  />
+
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-hairline bg-studio px-3 py-2">
+                  <span className="text-xs font-medium text-ink-muted">
+                    {scenario.targetScapegoat.name.split(" ")[0]} heat
+                  </span>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${scapegoatReadout.badgeClass}`}
+                  >
+                    {scapegoatReadout.label}
+                  </span>
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-sm">
-                  <span className="text-ink-muted">
-                    Heat on {scenario.targetScapegoat.name.split(" ")[0]}
-                  </span>
-                  <span className="font-semibold text-verified">{scapegoatHeat}/100</span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-studio">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {liveCast.map((member) => (
                   <div
-                    className="h-full rounded-full bg-verified transition-all duration-300"
-                    style={{ width: `${scapegoatHeat}%` }}
-                  />
-                </div>
+                    key={member.id}
+                    className="rounded-lg border border-hairline bg-obsidian/60 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="truncate font-semibold text-ink">
+                      {member.name.split(" ")[0]}
+                    </div>
+                    <div className={`font-medium ${getStanceClass(member.stanceLabel)}`}>
+                      {member.stanceLabel ?? "Watchful"}
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
 
@@ -394,8 +514,17 @@ export function DoubleAgentTrial({
                       : "mr-4 bg-panel text-ink"
                   }`}
                 >
-                  <div className="font-semibold text-brass">{line.speaker}</div>
-                  <p className="mt-0.5 text-ink">{line.message}</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-brass">{line.speaker}</span>
+                    {line.tone ? (
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                      >
+                        {line.tone}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="mt-1 text-ink">{line.message}</p>
                 </div>
               ))}
               {sending ? (
@@ -406,6 +535,7 @@ export function DoubleAgentTrial({
             <div className="flex gap-2">
               <input
                 type="text"
+                maxLength={500}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -419,7 +549,7 @@ export function DoubleAgentTrial({
                   }
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    sendCoverMessage();
+                    void sendCoverMessage();
                   }
                 }}
                 disabled={sending || turnsSent >= scenario.maxTurns || phase !== "active"}
@@ -432,7 +562,7 @@ export function DoubleAgentTrial({
               />
               <button
                 type="button"
-                onClick={sendCoverMessage}
+                onClick={() => void sendCoverMessage()}
                 disabled={sending || !draft.trim() || turnsSent >= scenario.maxTurns || phase !== "active"}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-brass bg-brass-dim px-4 py-2.5 text-sm font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian disabled:opacity-40"
               >
@@ -463,8 +593,16 @@ export function DoubleAgentTrial({
               <textarea
                 id="final-deflection"
                 rows={4}
+                maxLength={1000}
                 value={finalClosing}
-                onChange={(e) => setFinalClosing(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (next.length + 12 < finalClosing.length && closingRevisionsRef.current < 25) {
+                    closingRevisionsRef.current += 1;
+                    telemetryRef.current.push({ type: "draft_change", ts: Date.now() });
+                  }
+                  setFinalClosing(next);
+                }}
                 placeholder="Tie the room's emotion together and gently leave doubt on your target..."
                 className="w-full rounded-lg border border-hairline-strong bg-panel px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
               />
@@ -472,11 +610,15 @@ export function DoubleAgentTrial({
 
             <button
               type="button"
-              onClick={handleLockCover}
-              disabled={phase !== "active"}
+              onClick={() => void handleLockCover()}
+              disabled={phase !== "active" || turnsSent < 1 || sending}
               className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
             >
-              {phase === "submitting" ? "Scoring covert play..." : "Seal statement & face the vote"}
+              {phase === "submitting"
+                ? "Scoring covert play..."
+                : turnsSent < 1
+                  ? "Answer at least 1 question first"
+                  : "Seal statement & face the vote"}
             </button>
           </div>
         </div>

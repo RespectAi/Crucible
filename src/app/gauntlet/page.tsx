@@ -1,18 +1,30 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, RotateCcw, Swords } from "lucide-react";
 import { StudioHeader } from "@/components/layout/StudioHeader";
 import { PageBackBar } from "@/components/layout/PageBackBar";
 import { TrialRunner } from "@/components/trials/TrialRunner";
+import { requestDebrief } from "@/lib/ai/client";
 import { studioAudio } from "@/lib/audio";
 import { applyCastUpdates, createSeasonCast } from "@/lib/cast";
+import { parseChallengeParams, type ChallengeParams } from "@/lib/challenge";
 import { generateSessionSeed } from "@/lib/rng";
-import { buildStrengthDossier, computeCoreScores, selectArchetype } from "@/lib/scoring";
+import {
+  buildStrengthDossier,
+  computeCalibrationHonor,
+  computeCoreScores,
+  selectArchetype,
+} from "@/lib/scoring";
+import {
+  clearActiveSeason,
+  loadActiveSeason,
+  saveActiveSeason,
+  type ActiveGauntletSession,
+} from "@/lib/session";
 import { loadProfile, recordGauntletRun, updateContestantHandle } from "@/lib/storage";
 import { CORE_TRIALS, PRO_SEASON_TRIALS } from "@/lib/trials/registry";
-import type { DebriefResponse } from "@/lib/ai/fallback";
 import {
   CORE_DOMAINS,
   DOMAIN_LABELS,
@@ -34,6 +46,11 @@ export default function GauntletPage() {
   const [trialIndex, setTrialIndex] = useState(0);
   const [results, setResults] = useState<TrialResult[]>([]);
   const [lastResult, setLastResult] = useState<TrialResult | null>(null);
+  const [savedSession, setSavedSession] = useState<ActiveGauntletSession | null>(null);
+  const [challengeInfo, setChallengeInfo] = useState<ChallengeParams | null>(null);
+
+  const sessionIdRef = useRef<string>(generateSessionSeed("sess"));
+  const completedIndexRef = useRef<number>(-1);
 
   const [ratings, setRatings] = useState<Record<CoreSkillDomain, number>>({
     pressure: 70,
@@ -48,10 +65,33 @@ export default function GauntletPage() {
   useEffect(() => {
     const profile = loadProfile();
     setHandle(profile.handle || "Contestant");
-    const freshSeed = generateSessionSeed("season");
-    setSeasonSeed(freshSeed);
-    setCast(createSeasonCast(freshSeed));
+
+    const challenge = parseChallengeParams(new URLSearchParams(window.location.search));
+    if (challenge.seed) {
+      setChallengeInfo(challenge);
+      setSeasonSeed(challenge.seed);
+      setCast(createSeasonCast(challenge.seed));
+      if (challenge.format) {
+        setSeasonFormat(challenge.format);
+      }
+    } else {
+      const freshSeed = generateSessionSeed("season");
+      setSeasonSeed(freshSeed);
+      setCast(createSeasonCast(freshSeed));
+    }
+
+    const existing = loadActiveSeason();
+    if (existing) {
+      setSavedSession(existing);
+    }
   }, []);
+
+  function buildCurrentCalibration(): SelfCalibration {
+    return {
+      ratings,
+      topTwoPredicted: topTwo.length > 0 ? topTwo : ["pressure", "logic"],
+    };
+  }
 
   function toggleTopTwo(domain: CoreSkillDomain) {
     setTopTwo((prev) => {
@@ -65,10 +105,55 @@ export default function GauntletPage() {
     });
   }
 
+  function resumeSavedSeason() {
+    if (!savedSession) return;
+    sessionIdRef.current = savedSession.sessionId;
+    setHandle(savedSession.handle);
+    setSeasonSeed(savedSession.seasonSeed);
+    setSeasonFormat(savedSession.seasonFormat);
+    setRatings(savedSession.calibration.ratings);
+    setTopTwo(savedSession.calibration.topTwoPredicted);
+    setCast(savedSession.cast);
+    setTrialIndex(savedSession.trialIndex);
+    setResults(savedSession.results);
+    setLastResult(savedSession.results[savedSession.results.length - 1] ?? null);
+    setChallengeInfo(savedSession.challengeInfo ?? null);
+    completedIndexRef.current =
+      savedSession.stage === "interstitial"
+        ? savedSession.trialIndex
+        : savedSession.results.length - 1;
+    setStage(savedSession.stage);
+    setSavedSession(null);
+    studioAudio.play("confirm");
+  }
+
+  function abandonSavedSeason() {
+    clearActiveSeason();
+    setSavedSession(null);
+    completedIndexRef.current = -1;
+    studioAudio.play("tick");
+  }
+
   function confirmCalibration() {
+    const cleanHandle = handle.trim() || "Contestant";
     if (handle.trim()) {
-      updateContestantHandle(handle.trim());
+      updateContestantHandle(cleanHandle);
     }
+    sessionIdRef.current = generateSessionSeed("sess");
+    completedIndexRef.current = -1;
+    setSavedSession(null);
+    saveActiveSeason({
+      sessionId: sessionIdRef.current,
+      stage: "cast",
+      handle: cleanHandle,
+      seasonSeed,
+      seasonFormat,
+      calibration: buildCurrentCalibration(),
+      cast,
+      trialIndex: 0,
+      results: [],
+      challengeInfo,
+    });
     studioAudio.play("confirm");
     setStage("cast");
   }
@@ -76,11 +161,26 @@ export default function GauntletPage() {
   function startTrialStage(idx: number) {
     setTrialIndex(idx);
     setStage("trial");
+    saveActiveSeason({
+      sessionId: sessionIdRef.current,
+      stage: "trial",
+      handle: handle.trim() || "Contestant",
+      seasonSeed,
+      seasonFormat,
+      calibration: buildCurrentCalibration(),
+      cast,
+      trialIndex: idx,
+      results,
+      challengeInfo,
+    });
   }
 
   const activeSequence = seasonFormat === "pro" ? PRO_SEASON_TRIALS : CORE_TRIALS;
 
   async function handleTrialComplete(result: TrialResult) {
+    if (completedIndexRef.current === trialIndex) return;
+    completedIndexRef.current = trialIndex;
+
     const updatedResults = [...results, result];
     const updatedCast = applyCastUpdates(cast, result);
     setResults(updatedResults);
@@ -90,6 +190,18 @@ export default function GauntletPage() {
     if (trialIndex + 1 >= activeSequence.length) {
       await finishSeason(updatedResults, updatedCast);
     } else {
+      saveActiveSeason({
+        sessionId: sessionIdRef.current,
+        stage: "interstitial",
+        handle: handle.trim() || "Contestant",
+        seasonSeed,
+        seasonFormat,
+        calibration: buildCurrentCalibration(),
+        cast: updatedCast,
+        trialIndex,
+        results: updatedResults,
+        challengeInfo,
+      });
       setStage("interstitial");
     }
   }
@@ -97,42 +209,30 @@ export default function GauntletPage() {
   async function finishSeason(allResults: TrialResult[], finalCast: CastMember[]) {
     setStage("synthesizing");
 
-    const calibration: SelfCalibration = {
-      ratings,
-      topTwoPredicted: topTwo.length > 0 ? topTwo : ["pressure", "logic"],
-    };
-
+    const calibration = buildCurrentCalibration();
     const previewScores = computeCoreScores(allResults);
     const previewArchetype = selectArchetype(previewScores);
+    const previewHonor = computeCalibrationHonor(previewScores, calibration);
+    const playerReceipts = allResults.flatMap((r) => r.highlights).slice(0, 6);
     const sorted = CORE_DOMAINS.map((d) => ({ d, s: previewScores[d] })).sort((a, b) => b.s - a.s);
     const calibrationDeltas = {} as Record<CoreSkillDomain, number>;
     for (const d of CORE_DOMAINS) {
       calibrationDeltas[d] = previewScores[d] - calibration.ratings[d];
     }
 
-    let aiDebrief: DebriefResponse | undefined;
-    try {
-      const res = await fetch("/api/ai/debrief", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contestantHandle: handle.trim() || "Contestant",
-          archetypeTitle: previewArchetype.title,
-          coreScores: previewScores,
-          calibrationDeltas,
-          dominantDomain: sorted[0].d,
-          weakestDomain: sorted[sorted.length - 1].d,
-          weaknessSignals: allResults.flatMap((r) => r.weaknessSignals),
-          cast: finalCast,
-          highlights: allResults.flatMap((r) => r.highlights),
-        }),
-      });
-      if (res.ok) {
-        aiDebrief = (await res.json()) as DebriefResponse;
-      }
-    } catch {
-      // Deterministic dossier synthesis runs seamlessly below
-    }
+    const { data: aiDebrief } = await requestDebrief({
+      contestantHandle: handle.trim() || "Contestant",
+      archetypeTitle: previewArchetype.title,
+      coreScores: previewScores,
+      calibrationDeltas,
+      dominantDomain: sorted[0].d,
+      weakestDomain: sorted[sorted.length - 1].d,
+      weaknessSignals: allResults.flatMap((r) => r.weaknessSignals),
+      cast: finalCast,
+      highlights: allResults.flatMap((r) => r.highlights),
+      playerReceipts,
+      calibrationHonor: previewHonor,
+    });
 
     const profile = loadProfile();
     const dossier = buildStrengthDossier({
@@ -144,16 +244,24 @@ export default function GauntletPage() {
       trialResults: allResults,
       cast: finalCast,
       arenaScores: profile.bestArenaScores,
-      aiDebrief: aiDebrief
-        ? {
-            executiveSummary: aiDebrief.executiveSummary,
-            aiCoachingNote: aiDebrief.aiCoachingNote,
-            castDebrief: aiDebrief.castDebrief,
-          }
-        : undefined,
+      aiDebrief: {
+        executiveSummary: aiDebrief.executiveSummary,
+        aiCoachingNote: aiDebrief.aiCoachingNote,
+        castDebrief: aiDebrief.castDebrief,
+      },
     });
 
+    if (challengeInfo?.seed && challengeInfo.seed === seasonSeed) {
+      dossier.challengerMeta = {
+        handle: challengeInfo.challengerHandle ?? "Challenger",
+        seed: challengeInfo.seed,
+        coreScores: challengeInfo.challengerCoreScores,
+        averageScore: challengeInfo.challengerScore ?? undefined,
+      };
+    }
+
     recordGauntletRun(dossier);
+    clearActiveSeason();
     router.push("/dossier");
   }
 
@@ -172,6 +280,20 @@ export default function GauntletPage() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [isLockedInGame]);
 
+  const savedTotalTrials = savedSession
+    ? savedSession.seasonFormat === "pro"
+      ? PRO_SEASON_TRIALS.length
+      : CORE_TRIALS.length
+    : 6;
+  const savedDisplayTrialNum = savedSession
+    ? Math.min(
+        savedTotalTrials,
+        savedSession.stage === "interstitial"
+          ? savedSession.trialIndex + 2
+          : savedSession.trialIndex + 1
+      )
+    : 1;
+
   return (
     <div className="min-h-screen bg-obsidian text-ink">
       <StudioHeader locked={isLockedInGame} />
@@ -180,6 +302,60 @@ export default function GauntletPage() {
         {!isLockedInGame ? (
           <PageBackBar fallbackHref="/" backLabel="Back" showHomeLink />
         ) : null}
+
+        {stage === "calibrate" && savedSession ? (
+          <div className="mb-6 flex flex-col justify-between gap-4 rounded-2xl border border-brass bg-brass-dim p-5 sm:flex-row sm:items-center">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 font-display text-base font-bold text-brass">
+                <RotateCcw className="h-4 w-4" />
+                <span>
+                  Resume Trial {savedDisplayTrialNum} of {savedTotalTrials} (
+                  {savedSession.seasonFormat === "pro" ? "Pro" : "Standard"})
+                </span>
+              </div>
+              <p className="text-sm text-ink">
+                In-progress season for <strong>{savedSession.handle}</strong> (
+                {savedSession.results.length} of {savedTotalTrials} trials logged).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={resumeSavedSeason}
+                className="rounded-xl bg-brass px-5 py-2.5 text-sm font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
+              >
+                Resume season
+              </button>
+              <button
+                type="button"
+                onClick={abandonSavedSeason}
+                className="rounded-xl border border-hairline-strong bg-studio px-4 py-2.5 text-sm font-medium text-ink-muted transition-colors duration-150 hover:text-ink"
+              >
+                Abandon &amp; start fresh
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {stage === "calibrate" && challengeInfo?.seed ? (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brass/60 bg-panel px-5 py-3.5 text-sm">
+            <div className="flex items-center gap-2.5">
+              <Swords className="h-4 w-4 text-brass" />
+              <span className="font-semibold text-brass">
+                Seeded Challenge vs {challengeInfo.challengerHandle ?? "Challenger"}
+              </span>
+              {challengeInfo.challengerScore !== null ? (
+                <span className="text-ink-muted tabular-nums">
+                  (Target avg: {challengeInfo.challengerScore}/100)
+                </span>
+              ) : null}
+            </div>
+            <span className="text-xs text-ink-muted tabular-nums">
+              Seed locked: {challengeInfo.seed}
+            </span>
+          </div>
+        ) : null}
+
         {stage === "calibrate" ? (
           <section className="space-y-8 rounded-2xl border border-hairline bg-studio p-6 sm:p-10">
             <div className="space-y-2 border-b border-hairline pb-6">
@@ -218,9 +394,10 @@ export default function GauntletPage() {
                   <button
                     type="button"
                     role="tab"
+                    disabled={Boolean(challengeInfo?.format)}
                     aria-selected={seasonFormat === "standard"}
                     onClick={() => setSeasonFormat("standard")}
-                    className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors duration-150 ${
+                    className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed ${
                       seasonFormat === "standard"
                         ? "bg-brass text-obsidian"
                         : "text-ink-muted hover:text-ink"
@@ -231,9 +408,10 @@ export default function GauntletPage() {
                   <button
                     type="button"
                     role="tab"
+                    disabled={Boolean(challengeInfo?.format)}
                     aria-selected={seasonFormat === "pro"}
                     onClick={() => setSeasonFormat("pro")}
-                    className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors duration-150 ${
+                    className={`rounded-lg px-4 py-2 text-sm font-medium transition-colors duration-150 disabled:cursor-not-allowed ${
                       seasonFormat === "pro"
                         ? "bg-brass text-obsidian"
                         : "text-ink-muted hover:text-ink"
@@ -382,6 +560,7 @@ export default function GauntletPage() {
             mode="gauntlet"
             contestantHandle={handle.trim() || "Contestant"}
             cast={cast}
+            stepLabel={`Trial ${trialIndex + 1} of ${activeSequence.length}`}
             onComplete={handleTrialComplete}
           />
         ) : null}

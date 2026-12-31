@@ -18,7 +18,7 @@ import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
-export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) {
+export function AlibiRoomTrial({ seed, mode, stepLabel, onComplete }: TrialComponentProps) {
   const cases = useMemo(() => generateAlibiCases(seed), [seed]);
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [caseIdx, setCaseIdx] = useState(0);
@@ -28,6 +28,11 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
   const startedAtRef = useRef(0);
   const caseStartedAtRef = useRef(0);
   const caseTimeLimitRef = useRef(18);
+  const flaggedKeysRef = useRef<Set<AlibiField["key"]>>(new Set());
+  const caseIdxRef = useRef(0);
+  caseIdxRef.current = caseIdx;
+  const submittingCaseRef = useRef(false);
+  const finishedRef = useRef(false);
   const adaptiveRef = useRef(createAdaptiveState(1.0));
   const toggleRevisionsRef = useRef(0);
   const caseRecordsRef = useRef<Array<{ correct: boolean; difficultyTier: number }>>([]);
@@ -37,7 +42,7 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
   const currentCase = cases[caseIdx];
 
   useEffect(() => {
-    if (phase !== "active" || !currentCase) return;
+    if (phase !== "active") return;
     const timer = window.setInterval(() => {
       const left = Math.max(
         0,
@@ -45,12 +50,12 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       );
       setRemainingSec(left);
       if (left <= 0) {
-        submitCase(new Set(flaggedKeys));
+        submitCase(new Set(flaggedKeysRef.current));
       }
     }, 150);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, caseIdx, flaggedKeys, currentCase]);
+  }, [phase, caseIdx]);
 
   function startTrial() {
     startedAtRef.current = Date.now();
@@ -61,6 +66,9 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     telemetryRef.current = [];
     statsRef.current = { truePos: 0, falsePos: 0, missed: 0, totalContradictions: 0 };
     caseTimeLimitRef.current = cases[0].timeLimitSec;
+    flaggedKeysRef.current = new Set();
+    submittingCaseRef.current = false;
+    finishedRef.current = false;
     setCaseIdx(0);
     setFlaggedKeys(new Set());
     setRemainingSec(cases[0].timeLimitSec);
@@ -69,6 +77,7 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
   }
 
   function toggleField(key: AlibiField["key"]) {
+    if (submittingCaseRef.current || finishedRef.current) return;
     setFlaggedKeys((prev) => {
       const copy = new Set(prev);
       if (copy.has(key)) {
@@ -83,19 +92,25 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       } else {
         copy.add(key);
       }
+      flaggedKeysRef.current = copy;
       return copy;
     });
     studioAudio.play("tick");
   }
 
   function submitCase(selected: Set<AlibiField["key"]>) {
-    if (!currentCase) return;
+    if (submittingCaseRef.current || finishedRef.current) return;
+    const idx = caseIdxRef.current;
+    const activeCase = cases[idx];
+    if (!activeCase) return;
+    submittingCaseRef.current = true;
+
     let tp = 0;
     let fp = 0;
     let missed = 0;
     let actualCount = 0;
 
-    for (const field of currentCase.fields) {
+    for (const field of activeCase.fields) {
       const userFlagged = selected.has(field.key);
       if (field.isContradiction) {
         actualCount += 1;
@@ -111,7 +126,9 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     statsRef.current.missed += missed;
     statsRef.current.totalContradictions += actualCount;
 
-    const perfect = missed === 0 && fp === 0;
+    const perfect = activeCase.isCleanAlibi
+      ? selected.size === 0
+      : missed === 0 && fp === 0;
     const reactionMs = Date.now() - caseStartedAtRef.current;
     const tierSnapshot = adaptiveRef.current.tier;
     studioAudio.play(perfect ? "confirm" : "error");
@@ -122,7 +139,8 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       reactionMs,
       correct: perfect,
       meta: {
-        caseNumber: currentCase.caseNumber,
+        caseNumber: activeCase.caseNumber,
+        isCleanAlibi: activeCase.isCleanAlibi,
         tp,
         fp,
         missed,
@@ -137,23 +155,28 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       fastThresholdMs: 9500,
     });
 
-    if (caseIdx + 1 >= cases.length) {
+    if (idx + 1 >= cases.length) {
       finalize();
     } else {
-      const nextIdx = caseIdx + 1;
+      const nextIdx = idx + 1;
       const nextLimit = Math.max(
         12,
         Math.min(20, Math.round(cases[nextIdx].timeLimitSec / Math.pow(adaptiveRef.current.tier, 0.45)))
       );
       caseTimeLimitRef.current = nextLimit;
+      caseStartedAtRef.current = Date.now();
+      flaggedKeysRef.current = new Set();
+      caseIdxRef.current = nextIdx;
       setCaseIdx(nextIdx);
       setFlaggedKeys(new Set());
-      caseStartedAtRef.current = Date.now();
       setRemainingSec(nextLimit);
+      submittingCaseRef.current = false;
     }
   }
 
   function finalize() {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
     setPhase("done");
     const { truePos, falsePos, missed, totalContradictions } = statsRef.current;
     const recall = totalContradictions > 0 ? Math.round((truePos / totalContradictions) * 100) : 0;
@@ -220,7 +243,7 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
     <TrialShell
       title="The Alibi Room"
       subtitle="Compare the official security log against each suspect's statement and flag every contradiction."
-      stepLabel="Skill Arena · Observation"
+      stepLabel={stepLabel ?? "Skill Arena · Observation"}
       timeRemainingSec={phase === "active" ? remainingSec : 18}
       inRedZone={phase === "active" && remainingSec <= 5}
       progressLabel={
@@ -230,9 +253,11 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
       {phase === "briefing" ? (
         <div className="space-y-6">
           <p className="max-w-2xl text-base text-ink-muted">
-            Each case lasts 18 seconds. One or two fields in the witness statement subtly contradict
-            the official security log (swapped digits, shifted doors, altered timestamps). Click
-            every row that disagrees, then submit your audit.
+            Each case lasts 18 seconds. Compare the official security log against the suspect&apos;s
+            statement for subtle contradictions (swapped digits, shifted doors, altered timestamps).
+            Click every row that disagrees, then lock your audit. Note: some suspects are telling
+            the complete truth with 0 contradictions. If every detail matches, submit with nothing
+            flagged.
           </p>
           <button
             type="button"
@@ -251,6 +276,15 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
             <span className="text-sm text-ink-muted">
               Select all mismatched rows ({flaggedKeys.size} flagged)
             </span>
+          </div>
+
+          <div className="rounded-xl border border-hairline bg-obsidian/70 px-4 py-3.5">
+            <div className="text-xs font-semibold uppercase tracking-wide text-brass">
+              Recorded witness statement
+            </div>
+            <p className="mt-1.5 text-sm leading-relaxed text-ink">
+              &ldquo;{currentCase.witnessTranscript}&rdquo;
+            </p>
           </div>
 
           <div className="space-y-2.5">
@@ -290,10 +324,10 @@ export function AlibiRoomTrial({ seed, mode, onComplete }: TrialComponentProps) 
 
           <button
             type="button"
-            onClick={() => submitCase(flaggedKeys)}
+            onClick={() => submitCase(new Set(flaggedKeysRef.current))}
             className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
           >
-            Lock audit & continue
+            Lock audit &amp; continue
           </button>
         </div>
       ) : null}

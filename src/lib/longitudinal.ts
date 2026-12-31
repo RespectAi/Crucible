@@ -3,6 +3,7 @@ import {
   ARENA_DOMAINS,
   CORE_DOMAINS,
   DOMAIN_LABELS,
+  type ClearedWeakness,
   type ConfidenceTier,
   type ContestantProfile,
   type CoreSkillDomain,
@@ -11,6 +12,7 @@ import {
   type RealLifePrediction,
   type RecurringWeakness,
   type SkillDomain,
+  type TrialId,
   type WeaknessFlagId,
   type WeaknessSignal,
 } from "./types";
@@ -62,8 +64,17 @@ function computeDomainStat(
 
   const plainMean = sorted.reduce((sum, item) => sum + item.score, 0) / sorted.length;
   const variance =
-    sorted.reduce((sum, item) => sum + Math.pow(item.score - plainMean, 2), 0) / sorted.length;
+    sorted.length >= 2
+      ? sorted.reduce((sum, item) => sum + Math.pow(item.score - plainMean, 2), 0) /
+        (sorted.length - 1)
+      : 0;
   const stdDev = Number(Math.sqrt(variance).toFixed(1));
+  const sem =
+    sorted.length >= 2
+      ? Number(Math.max(1.5, stdDev / Math.sqrt(sorted.length)).toFixed(1))
+      : 6.5;
+  const ciLow = clamp(Math.round(weightedMean - 1.645 * sem), 5, 99);
+  const ciHigh = clamp(Math.round(weightedMean + 1.645 * sem), 5, 99);
 
   let stabilityLabel: DomainLongitudinalStat["stabilityLabel"] = "Single run";
   if (sorted.length >= 2) {
@@ -83,6 +94,9 @@ function computeDomainStat(
     stdDev,
     sampleCount: sorted.length,
     stabilityLabel,
+    sem,
+    ciLow,
+    ciHigh,
   };
 }
 
@@ -192,7 +206,9 @@ function buildRealLifePredictions(params: {
 }
 
 export function computeLongitudinalProfile(profile: ContestantProfile): LongitudinalProfile {
-  const runs = Array.isArray(profile.gauntletRuns) ? profile.gauntletRuns : [];
+  const rawRuns = Array.isArray(profile.gauntletRuns) ? profile.gauntletRuns : [];
+  // Sort runs explicitly newest-first by createdAt so trend and growth deltas are always chronological
+  const runs = [...rawRuns].sort((a, b) => b.createdAt - a.createdAt);
   const arenaHistory = Array.isArray(profile.arenaHistory) ? profile.arenaHistory : [];
   const totalGauntletRuns = runs.length;
   const totalArenaDrills = arenaHistory.length;
@@ -221,11 +237,17 @@ export function computeLongitudinalProfile(profile: ContestantProfile): Longitud
         domainObs[dom].push({ ts: run.createdAt, score, sourceWeight: 1.0 });
       }
     }
-    for (const dom of ARENA_DOMAINS) {
-      const score = run.arenaScores?.[dom];
-      if (typeof score === "number") {
-        domainObs[dom].push({ ts: run.createdAt, score, sourceWeight: 0.9 });
-      }
+    // Extract arena-domain observations strictly from run.trialResults (never run.arenaScores)
+    // to prevent double-counting when standalone arena scores are merged into a dossier snapshot.
+    const arenaTrialsInRun = (run.trialResults ?? []).filter((tr) =>
+      (ARENA_DOMAINS as string[]).includes(tr.primaryDomain)
+    );
+    for (const tr of arenaTrialsInRun) {
+      domainObs[tr.primaryDomain].push({
+        ts: tr.completedAt || run.createdAt,
+        score: tr.rawScore,
+        sourceWeight: 0.9,
+      });
     }
   }
 
@@ -271,47 +293,163 @@ export function computeLongitudinalProfile(profile: ContestantProfile): Longitud
     confidenceNote = "Based on one evaluation so far. Complete a second season or additional Skill Arena drills to separate true habits from one-off variance.";
   }
 
-  // Overall consistency index across domains with >= 2 samples
+  // Overall consistency index across domains with >= 2 samples (honest Run-1 pending state)
   const multiSampleStats = [...coreStats, ...arenaStats].filter((s) => s.sampleCount >= 2);
-  const avgStdDev =
-    multiSampleStats.length > 0
-      ? multiSampleStats.reduce((sum, s) => sum + s.stdDev, 0) / multiSampleStats.length
-      : 9.5;
-  const consistencyIndex =
-    totalEvaluations === 0
-      ? 0
-      : Math.round(clamp(100 - avgStdDev * 3.1, 20, 98));
+  const consistencyPending = multiSampleStats.length === 0;
+  const avgStdDev = !consistencyPending
+    ? multiSampleStats.reduce((sum, s) => sum + s.stdDev, 0) / multiSampleStats.length
+    : 0;
+  const consistencyIndex = consistencyPending
+    ? 0
+    : Math.round(clamp(100 - avgStdDev * 3.1, 20, 98));
 
-  // Aggregate recurring weaknesses across all runs & arena drills
-  const weaknessBuckets = new Map<
-    WeaknessFlagId,
-    { latest: WeaknessSignal; occurrences: number }
-  >();
-  const allWeaknessSources: WeaknessSignal[] = [
-    ...runs.flatMap((r) => r.weaknessSignals ?? []),
-    ...arenaHistory.flatMap((a) => a.weaknessSignals ?? []),
-  ];
-  for (const w of allWeaknessSources) {
-    const existing = weaknessBuckets.get(w.id);
-    if (!existing) {
-      weaknessBuckets.set(w.id, { latest: w, occurrences: 1 });
-    } else {
-      existing.occurrences += 1;
+  // Build chronological trial-level evaluations so totalRelevantRuns and clearedWeaknesses
+  // are scoped strictly to evaluations that actually ran each weakness's trialId.
+  interface TrialEvaluationRecord {
+    ts: number;
+    trialId: TrialId;
+    weaknesses: WeaknessSignal[];
+  }
+
+  const trialEvalsByTrial = new Map<TrialId, TrialEvaluationRecord[]>();
+  const pushTrialEval = (rec: TrialEvaluationRecord) => {
+    const list = trialEvalsByTrial.get(rec.trialId) ?? [];
+    list.push(rec);
+    trialEvalsByTrial.set(rec.trialId, list);
+  };
+
+  for (const run of runs) {
+    const runTrials = run.trialResults ?? [];
+    const seenInRun = new Set<TrialId>();
+    const runWeaknessesByTrial = new Map<TrialId, WeaknessSignal[]>();
+
+    for (const w of run.weaknessSignals ?? []) {
+      const list = runWeaknessesByTrial.get(w.trialId) ?? [];
+      list.push(w);
+      runWeaknessesByTrial.set(w.trialId, list);
+    }
+
+    for (const tr of runTrials) {
+      seenInRun.add(tr.trialId);
+      const merged = new Map<WeaknessFlagId, WeaknessSignal>();
+      for (const w of tr.weaknessSignals ?? []) {
+        merged.set(w.id, w);
+      }
+      for (const w of runWeaknessesByTrial.get(tr.trialId) ?? []) {
+        merged.set(w.id, w);
+      }
+      pushTrialEval({
+        ts: tr.completedAt || run.createdAt,
+        trialId: tr.trialId,
+        weaknesses: [...merged.values()],
+      });
+    }
+
+    // Handle any dossier-level weakness whose trialId wasn't in run.trialResults (e.g. legacy saves)
+    for (const [trialId, list] of runWeaknessesByTrial.entries()) {
+      if (!seenInRun.has(trialId)) {
+        pushTrialEval({
+          ts: run.createdAt,
+          trialId,
+          weaknesses: list,
+        });
+      }
     }
   }
 
+  for (const drill of arenaHistory) {
+    pushTrialEval({
+      ts: drill.completedAt || drill.startedAt || 0,
+      trialId: drill.trialId,
+      weaknesses: drill.weaknessSignals ?? [],
+    });
+  }
+
+  // Sort each trial's evaluations oldest -> newest for chronological tracking
+  for (const list of trialEvalsByTrial.values()) {
+    list.sort((a, b) => a.ts - b.ts);
+  }
+
+  // Aggregate recurring weaknesses & cleared weaknesses by (id, trialId)
+  const weaknessBuckets = new Map<
+    string,
+    { id: WeaknessFlagId; latest: WeaknessSignal; latestTs: number; occurrences: number; trialId: TrialId }
+  >();
+  const clearedWeaknesses: ClearedWeakness[] = [];
+
+  for (const [trialId, evals] of trialEvalsByTrial.entries()) {
+    const byId = new Map<
+      WeaknessFlagId,
+      { latest: WeaknessSignal; latestTs: number; occurrences: number; lastIdx: number }
+    >();
+
+    evals.forEach((ev, idx) => {
+      for (const w of ev.weaknesses) {
+        const entry = byId.get(w.id);
+        if (!entry) {
+          byId.set(w.id, { latest: w, latestTs: ev.ts, occurrences: 1, lastIdx: idx });
+        } else {
+          entry.occurrences += 1;
+          entry.lastIdx = idx;
+          if (ev.ts >= entry.latestTs) {
+            entry.latest = w;
+            entry.latestTs = ev.ts;
+          }
+        }
+
+        const bucketKey = `${w.id}::${trialId}`;
+        const globalEntry = weaknessBuckets.get(bucketKey);
+        if (!globalEntry) {
+          weaknessBuckets.set(bucketKey, {
+            id: w.id,
+            latest: w,
+            latestTs: ev.ts,
+            occurrences: 1,
+            trialId,
+          });
+        } else {
+          globalEntry.occurrences += 1;
+          if (ev.ts >= globalEntry.latestTs) {
+            globalEntry.latest = w;
+            globalEntry.latestTs = ev.ts;
+          }
+        }
+      }
+    });
+
+    // A weakness is cleared if it occurred >= 1 time earlier AND did NOT occur in the 2 most recent evaluations of this trialId
+    for (const [id, info] of byId.entries()) {
+      const cleanStreak = evals.length - 1 - info.lastIdx;
+      if (info.occurrences >= 1 && cleanStreak >= 2) {
+        clearedWeaknesses.push({
+          id,
+          title: info.latest.title,
+          domain: info.latest.domain,
+          trialId,
+          priorOccurrences: info.occurrences,
+          cleanStreak,
+        });
+      }
+    }
+  }
+
+  const clearedKeySet = new Set(clearedWeaknesses.map((c) => `${c.id}::${c.trialId}`));
+
   const recurringWeaknesses: RecurringWeakness[] = [...weaknessBuckets.entries()]
-    .filter(([, entry]) => entry.occurrences >= 2)
+    .filter(([key, entry]) => entry.occurrences >= 2 && !clearedKeySet.has(key))
     .sort((a, b) => b[1].occurrences - a[1].occurrences)
     .slice(0, 4)
-    .map(([id, entry]) => ({
-      id,
-      title: entry.latest.title,
-      domain: entry.latest.domain,
-      occurrences: entry.occurrences,
-      totalRelevantRuns: Math.max(entry.occurrences, totalEvaluations),
-      latestEvidence: entry.latest.evidence,
-    }));
+    .map(([, entry]) => {
+      const relevantCount = trialEvalsByTrial.get(entry.trialId)?.length ?? entry.occurrences;
+      return {
+        id: entry.id,
+        title: entry.latest.title,
+        domain: entry.latest.domain,
+        occurrences: entry.occurrences,
+        totalRelevantRuns: Math.max(entry.occurrences, relevantCount),
+        latestEvidence: entry.latest.evidence,
+      };
+    });
 
   // Aggregate cross-modifiers & calibration bias for real-life predictions
   const avgIntegrity =
@@ -341,7 +479,10 @@ export function computeLongitudinalProfile(profile: ContestantProfile): Longitud
         )
       : 0;
 
-  const recurringIds = new Set(recurringWeaknesses.map((w) => w.id));
+  const clearedIds = new Set(clearedWeaknesses.map((c) => c.id));
+  const recurringIds = new Set(
+    recurringWeaknesses.map((w) => w.id).filter((id) => !clearedIds.has(id))
+  );
   const realLifePredictions =
     totalEvaluations > 0
       ? buildRealLifePredictions({
@@ -393,10 +534,12 @@ export function computeLongitudinalProfile(profile: ContestantProfile): Longitud
     confidenceTitle,
     confidenceNote,
     consistencyIndex,
+    consistencyPending,
     meanCoreScores,
     coreStats,
     arenaStats,
     recurringWeaknesses,
+    clearedWeaknesses,
     realLifePredictions,
     growthSummary,
   };

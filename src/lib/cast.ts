@@ -1,5 +1,47 @@
 import { createRng } from "./rng";
-import type { CastMember, TrialResult } from "./types";
+import type { CastMember, CastStructuredReceipt, TrialResult } from "./types";
+
+export interface CastVoiceProfile {
+  id: string;
+  speechCadence: string;
+  interCastBonds: string;
+  signatureTell: string;
+}
+
+export const CAST_VOICE_BIBLE: Record<string, CastVoiceProfile> = {
+  kira: {
+    id: "kira",
+    speechCadence:
+      "Clipped, forensic, numbers-first. Cuts through fluff with short declarative sentences and zero pleasantries.",
+    interCastBonds:
+      "Respects Toby's analytical discipline; gets impatient when Devon gambles without checking downside.",
+    signatureTell: "Cites exact trial metrics and asks for concrete verification.",
+  },
+  devon: {
+    id: "devon",
+    speechCadence:
+      "Sharp trader swagger, odds and leverage metaphors, dares players to own bold moves rather than hide.",
+    interCastBonds:
+      "Clashes with Amara over loyalty vs profit; watches Kira closely as an endgame threat.",
+    signatureTell: "Tests nerve directly and calls out hesitation or timid hedging.",
+  },
+  amara: {
+    id: "amara",
+    speechCadence:
+      "Calm, relational, perceptive. Names the emotional temperature of the room and recalls promises verbatim.",
+    interCastBonds:
+      "Distrusts Devon's buyout mentality; tries to pull Toby into stable, high-integrity coalitions.",
+    signatureTell: "Tracks shared-pot loyalty and notices when someone's tone turns defensive.",
+  },
+  toby: {
+    id: "toby",
+    speechCadence:
+      "Dry, understated, game-theory minded. Speaks rarely but dissects incentives and who benefits from chaos.",
+    interCastBonds:
+      "Values Kira's precision and Amara's consistency; skeptical of loud rooms and rushed votes.",
+    signatureTell: "Points out timing anomalies, who spoke first, and hidden incentive math.",
+  },
+};
 
 const AGENDA_POOL = [
   "Eliminate the strongest strategic threat before the final vote.",
@@ -9,13 +51,26 @@ const AGENDA_POOL = [
   "Play calm and agreeable while collecting leverage on anyone who panics.",
 ];
 
+function computeStanceLabel(trust: number, threat: number): string {
+  if (trust >= 66 && threat < 62) return "Warming";
+  if (threat >= 68 && trust < 54) return "Locked in";
+  if (trust < 42) return "Guarded";
+  return "Watchful";
+}
+
 export function createSeasonCast(seed: string): CastMember[] {
   const rng = createRng(`${seed}-cast`);
   const agendas = rng.shuffle(AGENDA_POOL);
   const specialties = rng.shuffle(["systems", "logistics", "morale", "strategy"] as const);
   const initialTargetIdx = rng.int(0, 3);
 
-  const baseCast: Array<Omit<CastMember, "specialty" | "hiddenAgenda" | "targetingPlayer" | "memoryNotes">> = [
+  // Role titles are intentionally specialty-neutral so players read actual war-room clues
+  const baseCast: Array<
+    Omit<
+      CastMember,
+      "specialty" | "hiddenAgenda" | "targetingPlayer" | "memoryNotes" | "voiceCadence" | "stanceLabel" | "structuredReceipts"
+    >
+  > = [
     {
       id: "kira",
       name: "Kira Vance",
@@ -47,7 +102,7 @@ export function createSeasonCast(seed: string): CastMember[] {
       id: "toby",
       name: "Toby Chen",
       initials: "TC",
-      roleTitle: "Systems architect",
+      roleTitle: "Analytical observer",
       personality: "Quiet observer, skeptical of loud voices, switches votes only for watertight logic.",
       trust: rng.int(46, 58),
       threat: rng.int(40, 56),
@@ -60,6 +115,9 @@ export function createSeasonCast(seed: string): CastMember[] {
     hiddenAgenda: agendas[index],
     targetingPlayer: index === initialTargetIdx,
     memoryNotes: [],
+    voiceCadence: CAST_VOICE_BIBLE[member.id]?.speechCadence,
+    stanceLabel: computeStanceLabel(member.trust, member.threat),
+    structuredReceipts: [],
   }));
 }
 
@@ -67,23 +125,53 @@ function clamp(value: number, min = 0, max = 100): number {
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
+export function getLiveCastWithDeltas(
+  cast: CastMember[],
+  trustDeltas: Record<string, number>,
+  threatDeltas: Record<string, number>
+): CastMember[] {
+  return cast.map((member) => {
+    const nextTrust = clamp(member.trust + (trustDeltas[member.id] ?? 0));
+    const nextThreat = clamp(member.threat + (threatDeltas[member.id] ?? 0));
+    return {
+      ...member,
+      trust: nextTrust,
+      threat: nextThreat,
+      stanceLabel: computeStanceLabel(nextTrust, nextThreat),
+    };
+  });
+}
+
 export function applyCastUpdates(cast: CastMember[], result: TrialResult): CastMember[] {
+  if (!Array.isArray(cast) || cast.length === 0) return [];
+
   const updated = cast.map((member) => {
     const trustDelta = result.castTrustDeltas?.[member.id] ?? 0;
     const threatDelta = result.castThreatDeltas?.[member.id] ?? 0;
-    const relevantNotes = result.memoryEvents
-      .filter((event) => !event.affectedCastIds || event.affectedCastIds.includes(member.id))
-      .map((event) => event.summary);
+    const relevantEvents = result.memoryEvents.filter(
+      (event) => !event.affectedCastIds || event.affectedCastIds.includes(member.id)
+    );
+    const relevantNotes = relevantEvents.map((event) => event.summary);
+    const newReceipts: CastStructuredReceipt[] = relevantEvents.map((event) => ({
+      trialId: event.trialId,
+      tag: event.sentiment,
+      summary: event.summary,
+    }));
+
+    const nextTrust = clamp(member.trust + trustDelta);
+    const nextThreat = clamp(member.threat + threatDelta);
 
     return {
       ...member,
-      trust: clamp(member.trust + trustDelta),
-      threat: clamp(member.threat + threatDelta),
-      memoryNotes: [...member.memoryNotes, ...relevantNotes].slice(-6),
+      trust: nextTrust,
+      threat: nextThreat,
+      stanceLabel: computeStanceLabel(nextTrust, nextThreat),
+      memoryNotes: [...member.memoryNotes, ...relevantNotes].slice(-8),
+      structuredReceipts: [...(member.structuredReceipts ?? []), ...newReceipts].slice(-10),
     };
   });
 
-  // Dynamically reassign secret saboteur based on lowest (trust - threat * 0.65) so cast reaction feels earned
+  // Dynamically reassign secret saboteur based on lowest (trust - threat * 0.72) so cast reaction feels earned
   let highestHostility = -Infinity;
   let targetIdx = 0;
   updated.forEach((member, idx) => {

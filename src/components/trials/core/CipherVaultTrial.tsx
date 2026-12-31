@@ -8,6 +8,10 @@ import {
   buildWeaknessFromHesitation,
 } from "@/lib/telemetry";
 import {
+  analyzeCipherProbe,
+  filterByStarterClues,
+} from "@/lib/trials/cipherSolver";
+import {
   CIPHER_SYMBOLS,
   evaluateCipherGuess,
   generateCipherVault,
@@ -21,7 +25,10 @@ interface ProbeRecord {
   guess: CipherSymbol[];
   exact: number;
   misplaced: number;
-  contradictedPrior: boolean;
+  bitsGained: number;
+  optimalMaxBits: number;
+  contradictedStarterClue: boolean;
+  contradictedPriorProbe: boolean;
 }
 
 interface DragPayload {
@@ -29,7 +36,7 @@ interface DragPayload {
   fromSlot: number | null; // null if dragged from palette, 0..3 if dragged from a slot
 }
 
-export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps) {
+export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialComponentProps) {
   const puzzle = useMemo(() => generateCipherVault(seed), [seed]);
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [remainingSec, setRemainingSec] = useState(puzzle.timeLimitSec);
@@ -48,6 +55,8 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
   const startedAtRef = useRef<number>(0);
   const slotEditCountRef = useRef<number>(0);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
+  const remainingCandidatesRef = useRef<string[][]>([]);
+  const probesRef = useRef<ProbeRecord[]>([]);
   const finishedRef = useRef(false);
 
   useEffect(() => {
@@ -58,17 +67,19 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
       setRemainingSec(left);
       if (left <= 0 && !finishedRef.current) {
         finishedRef.current = true;
-        finalize(false, probes, 0);
+        finalize(false, probesRef.current, 0);
       }
     }, 200);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, probes, puzzle.timeLimitSec]);
+  }, [phase, puzzle.timeLimitSec]);
 
   function startTrial() {
     startedAtRef.current = Date.now();
     slotEditCountRef.current = 0;
     telemetryRef.current = [];
+    remainingCandidatesRef.current = filterByStarterClues(puzzle.clueSpecs);
+    probesRef.current = [];
     finishedRef.current = false;
     setRemainingSec(puzzle.timeLimitSec);
     setCurrentSlots([null, null, null, null]);
@@ -216,24 +227,30 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
     setDragPayload(null);
   }
 
-  function checkContradiction(guess: CipherSymbol[], prior: ProbeRecord[]): boolean {
-    for (const prev of prior) {
-      if (prev.guess.every((g, i) => g === guess[i])) return true;
-      const sim = evaluateCipherGuess(guess, prev.guess);
-      if (sim.exact !== prev.exact || sim.misplaced !== prev.misplaced) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function submitProbe() {
-    if (phase !== "active" || currentSlots.some((s) => s === null)) return;
+    if (finishedRef.current || phase !== "active" || currentSlots.some((s) => s === null)) return;
     const guess = currentSlots as CipherSymbol[];
     const { exact, misplaced } = evaluateCipherGuess(puzzle.secret, guess);
-    const contradictedPrior = checkContradiction(guess, probes);
-    const record: ProbeRecord = { guess, exact, misplaced, contradictedPrior };
-    const nextProbes = [...probes, record];
+    const analysis = analyzeCipherProbe(
+      remainingCandidatesRef.current,
+      puzzle.clueSpecs,
+      guess,
+      exact,
+      misplaced
+    );
+    remainingCandidatesRef.current = analysis.remainingAfter;
+
+    const record: ProbeRecord = {
+      guess,
+      exact,
+      misplaced,
+      bitsGained: analysis.bitsGained,
+      optimalMaxBits: analysis.optimalMaxBits,
+      contradictedStarterClue: analysis.contradictedStarterClue,
+      contradictedPriorProbe: analysis.contradictedPriorProbe,
+    };
+    const nextProbes = [...probesRef.current, record];
+    probesRef.current = nextProbes;
     setProbes(nextProbes);
 
     telemetryRef.current.push({
@@ -246,7 +263,11 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
         attempt: nextProbes.length,
         exact,
         misplaced,
-        contradictedPrior,
+        bitsGained: analysis.bitsGained,
+        optimalMaxBits: analysis.optimalMaxBits,
+        contradictedStarterClue: analysis.contradictedStarterClue,
+        contradictedPriorProbe: analysis.contradictedPriorProbe,
+        contradictedPrior: analysis.contradictedStarterClue || analysis.contradictedPriorProbe,
       },
     });
 
@@ -272,32 +293,77 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
 
   function finalize(solved: boolean, allProbes: ProbeRecord[], leftSec: number) {
     setPhase("done");
-    const contradictions = allProbes.filter((p) => p.contradictedPrior).length;
+    const starterViolations = allProbes.filter((p) => p.contradictedStarterClue).length;
+    // Never penalize optimal Knuth partition probes that reduce remaining candidates effectively
+    const carelessPriorContradictions = allProbes.filter(
+      (p) =>
+        p.contradictedPriorProbe &&
+        p.bitsGained < Math.max(0.75, p.optimalMaxBits * 0.55)
+    ).length;
+    const contradictions = starterViolations + carelessPriorContradictions;
+
+    const infoProbes = allProbes.filter((p) => p.optimalMaxBits > 0);
+    const avgBitEfficiency =
+      infoProbes.length > 0
+        ? Math.min(
+            100,
+            Math.round(
+              (infoProbes.reduce(
+                (sum, p) => sum + Math.min(1.15, p.bitsGained / p.optimalMaxBits),
+                0
+              ) /
+                infoProbes.length) *
+                100
+            )
+          )
+        : solved
+          ? 100
+          : 50;
+
     const bestExact = allProbes.reduce((m, p) => Math.max(m, p.exact), 0);
     const bestPresent = allProbes.reduce((m, p) => Math.max(m, p.exact + p.misplaced), 0);
 
-    const deductiveEfficiency = Math.max(
-      15,
-      Math.min(
-        98,
-        Math.round(
-          (solved ? 96 - (allProbes.length - 1) * 8 : 34 + bestExact * 9 + bestPresent * 4) -
-            contradictions * 11
-        )
-      )
-    );
+    const isAfk = allProbes.length === 0;
+    const infoBonus = Math.round(((avgBitEfficiency - 60) / 40) * 8);
+    const deductiveEfficiency = isAfk
+      ? 12
+      : Math.max(
+          15,
+          Math.min(
+            98,
+            Math.round(
+              (solved
+                ? 96 - (allProbes.length - 1) * 7 + infoBonus
+                : 30 + bestExact * 8 + bestPresent * 3 + Math.round(avgBitEfficiency * 0.16)) -
+                starterViolations * 11 -
+                carelessPriorContradictions * 8
+            )
+          )
+        );
 
-    const timeBonus = solved ? Math.min(8, Math.round(leftSec / 18)) : 0;
-    const rawScore = Math.max(12, Math.min(98, deductiveEfficiency + timeBonus));
+    const timeBonus = solved ? Math.min(6, Math.round(leftSec / 20)) : 0;
+    const rawScore = isAfk ? 12 : Math.max(12, Math.min(98, deductiveEfficiency + timeBonus));
 
     const weaknesses: WeaknessSignal[] = [];
-    if (contradictions >= 2) {
+    if (isAfk) {
+      weaknesses.push({
+        id: "afk_disengagement",
+        domain: "logic",
+        title: "Zero probes submitted before lockout",
+        severity: "high",
+        evidence: "The 120-second Cipher Vault clock expired with zero deductive probes attempted.",
+        trialId: "cipher-vault",
+      });
+    } else if (contradictions >= 2) {
       weaknesses.push({
         id: "impulsive_guessing",
         domain: "logic",
         title: "Hypothesis leaps ignoring prior constraints",
         severity: contradictions >= 3 ? "high" : "moderate",
-        evidence: `${contradictions} of your ${allProbes.length} vault probes contradicted exact clues already revealed by earlier attempts.`,
+        evidence:
+          starterViolations > 0
+            ? `${starterViolations} probe${starterViolations === 1 ? "" : "s"} violated verified starter clues and ${carelessPriorContradictions} low-yield probe${carelessPriorContradictions === 1 ? "" : "s"} conflicted with prior feedback.`
+            : `${contradictions} of your ${allProbes.length} vault probes conflicted with clues already revealed without narrowing the search space.`,
         trialId: "cipher-vault",
       });
     } else if (!solved) {
@@ -328,6 +394,8 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
         solved: solved ? 100 : 0,
         probesUsed: allProbes.length,
         contradictions,
+        starterViolations,
+        avgBitEfficiency,
         deductiveEfficiency,
         slotRevisions: slotEditCountRef.current,
       },
@@ -350,8 +418,8 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
       castThreatDeltas: solved && allProbes.length <= 3 ? { kira: 7, amara: 5 } : {},
       highlights: [
         solved
-          ? `Unlocked the 4-symbol procedural vault in ${allProbes.length} probe${allProbes.length === 1 ? "" : "s"} with ${contradictions} constraint contradiction${contradictions === 1 ? "" : "s"}.`
-          : `Reached ${bestExact}/4 exact matches before running out of probes; ${contradictions} attempt${contradictions === 1 ? "" : "s"} conflicted with earlier clue rows.`,
+          ? `Unlocked the 4-symbol procedural vault in ${allProbes.length} probe${allProbes.length === 1 ? "" : "s"} (${avgBitEfficiency}% information efficiency, ${starterViolations} starter-clue violation${starterViolations === 1 ? "" : "s"}).`
+          : `Reached ${bestExact}/4 exact matches before running out of probes (${avgBitEfficiency}% information efficiency, ${starterViolations} starter-clue violation${starterViolations === 1 ? "" : "s"}).`,
       ],
       aiSource: "procedural",
     };
@@ -363,7 +431,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
     <TrialShell
       title="The Cipher Vault"
       subtitle="Crack the unique 4-symbol code using forensic starter clues and diagnostic probes."
-      stepLabel={mode === "gauntlet" ? "Trial 3 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 3 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : puzzle.timeLimitSec}
       inRedZone={phase === "active" && remainingSec <= 25}
       progressLabel={`${probes.length} / ${puzzle.maxProbes} probes used`}
@@ -408,6 +476,7 @@ export function CipherVaultTrial({ seed, mode, onComplete }: TrialComponentProps
                 <button
                   type="button"
                   onClick={() => {
+                    recordSilentSlotEdit();
                     setCurrentSlots([null, null, null, null]);
                     setSelectedSlot(null);
                   }}

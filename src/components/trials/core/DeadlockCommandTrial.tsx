@@ -2,8 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
+import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
+import type { CastTurnResponse } from "@/lib/ai/fallback";
 import { studioAudio } from "@/lib/audio";
-import type { CastTurnResponse, EvaluateResponse } from "@/lib/ai/fallback";
+import { createSeasonCast, getLiveCastWithDeltas } from "@/lib/cast";
 import {
   analyzeDecisionHesitation,
   analyzeTypingFluency,
@@ -15,24 +17,41 @@ import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
+type CastTone = CastTurnResponse["replies"][number]["tone"];
+
 interface ChatLine {
+  castId?: string;
   speaker: string;
   message: string;
+  tone?: CastTone;
   isPlayer?: boolean;
 }
+
+const TONE_BADGE_STYLES: Record<CastTone, string> = {
+  convinced: "border-verified/40 bg-verified-dim text-verified",
+  skeptical: "border-brass/40 bg-brass-dim text-brass",
+  defensive: "border-redzone/40 bg-redzone-dim text-redzone",
+  calculating: "border-hairline-strong bg-studio text-ink-muted",
+};
 
 export function DeadlockCommandTrial({
   seed,
   mode,
   contestantHandle,
   cast,
+  stepLabel,
   onComplete,
 }: TrialComponentProps) {
-  const scenario = useMemo(() => generateDeadlockScenario(seed, cast), [seed, cast]);
+  const activeCast = useMemo(
+    () => (cast.length > 0 ? cast : createSeasonCast(seed)),
+    [cast, seed]
+  );
+  const scenario = useMemo(() => generateDeadlockScenario(seed, activeCast), [seed, activeCast]);
 
   const [phase, setPhase] = useState<"briefing" | "active" | "submitting" | "done">("briefing");
   const [remainingSec, setRemainingSec] = useState(300);
   const [chat, setChat] = useState<ChatLine[]>([]);
+  const [tableNote, setTableNote] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [turnsSent, setTurnsSent] = useState(0);
@@ -44,25 +63,46 @@ export function DeadlockCommandTrial({
   const startedAtRef = useRef<number>(0);
   const turnPromptTsRef = useRef<number>(0);
   const typingRef = useRef({ firstKeyTs: 0, backspaces: 0, charsTyped: 0 });
-  const rubricSamplesRef = useRef<Array<{ clarity: number; persuasion: number; specificity: number }>>([]);
+  const rubricSamplesRef = useRef<
+    Array<{ clarity: number; persuasion: number; specificity: number; note: string }>
+  >([]);
   const trustDeltasRef = useRef<Record<string, number>>({});
   const threatDeltasRef = useRef<Record<string, number>>({});
   const telemetryRef = useRef<TelemetryEvent[]>([]);
-  const finishedRef = useRef(false);
+  const submittingRef = useRef(false);
+  const sendingRef = useRef(false);
+  const latestStateRef = useRef({
+    chat,
+    assignments,
+    finalDirective,
+    turnsSent,
+    remainingSec,
+    aiSource,
+    modelUsed,
+  });
+
+  latestStateRef.current = {
+    chat,
+    assignments,
+    finalDirective,
+    turnsSent,
+    remainingSec,
+    aiSource,
+    modelUsed,
+  };
 
   useEffect(() => {
     if (phase !== "active") return;
     const timer = window.setInterval(() => {
       const left = Math.max(0, 300 - (Date.now() - startedAtRef.current) / 1000);
       setRemainingSec(left);
-      if (left <= 0 && !finishedRef.current) {
-        finishedRef.current = true;
-        handleLockCommand();
+      if (left <= 0 && !submittingRef.current) {
+        void handleLockCommand(true);
       }
     }, 250);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, assignments, finalDirective]);
+  }, [phase]);
 
   function startTrial() {
     const now = Date.now();
@@ -73,18 +113,21 @@ export function DeadlockCommandTrial({
     rubricSamplesRef.current = [];
     trustDeltasRef.current = {};
     threatDeltasRef.current = {};
-    finishedRef.current = false;
+    submittingRef.current = false;
+    sendingRef.current = false;
 
     setChat(
       scenario.openingObjections.map((o) => ({
+        castId: o.castId,
         speaker: o.speaker,
         message: o.text,
       }))
     );
+    setTableNote("");
     setAssignments({
-      [scenario.tasks[0].id]: cast[0]?.id ?? "",
-      [scenario.tasks[1].id]: cast[1]?.id ?? "",
-      [scenario.tasks[2].id]: cast[2]?.id ?? "",
+      [scenario.tasks[0].id]: activeCast[0]?.id ?? "",
+      [scenario.tasks[1].id]: activeCast[1]?.id ?? "",
+      [scenario.tasks[2].id]: activeCast[2]?.id ?? "",
     });
     setTurnsSent(0);
     setFinalDirective("");
@@ -94,13 +137,28 @@ export function DeadlockCommandTrial({
   }
 
   async function sendWarRoomMessage() {
-    if (!draft.trim() || sending || turnsSent >= 3) return;
+    if (
+      !draft.trim() ||
+      sendingRef.current ||
+      sending ||
+      turnsSent >= 3 ||
+      phase !== "active" ||
+      submittingRef.current
+    ) {
+      return;
+    }
+    sendingRef.current = true;
     const msg = draft.trim();
+    const prevChat = latestStateRef.current.chat;
+    const nextTurnNumber = latestStateRef.current.turnsSent + 1;
+
     setDraft("");
     setSending(true);
-    const nextChat = [...chat, { speaker: contestantHandle, message: msg, isPlayer: true }];
+    const nextChat: ChatLine[] = [
+      ...prevChat,
+      { speaker: contestantHandle, message: msg, isPlayer: true },
+    ];
     setChat(nextChat);
-    setTurnsSent((t) => t + 1);
 
     const now = Date.now();
     const tStats = typingRef.current;
@@ -114,8 +172,8 @@ export function DeadlockCommandTrial({
     telemetryRef.current.push({
       type: "warroom_message",
       ts: now,
-      remainingMs: remainingSec * 1000,
-      inRedZone: remainingSec <= 45,
+      remainingMs: latestStateRef.current.remainingSec * 1000,
+      inRedZone: latestStateRef.current.remainingSec <= 45,
       meta: {
         wordCount: msg.split(/\s+/).length,
         backspaceCount: tStats.backspaces,
@@ -125,60 +183,79 @@ export function DeadlockCommandTrial({
     });
 
     try {
-      const res = await fetch("/api/ai/cast-turn", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "deadlock",
-          scenarioTitle: scenario.title,
-          scenarioContext: `${scenario.briefing} Tasks: ${scenario.tasks.map((t) => `${t.title} (${t.optimalSpecialty})`).join("; ")}`,
-          playerHandle: contestantHandle,
-          playerMessage: msg,
-          turnNumber: turnsSent + 1,
-          cast,
-          history: nextChat.map((c) => ({ speaker: c.speaker, message: c.message })),
-        }),
+      const liveCast = getLiveCastWithDeltas(
+        activeCast,
+        trustDeltasRef.current,
+        threatDeltasRef.current
+      );
+      const { data } = await requestCastTurn({
+        mode: "deadlock",
+        scenarioTitle: scenario.title,
+        scenarioContext: `${scenario.briefing} Tasks: ${scenario.tasks.map((t) => `${t.title} (${t.optimalSpecialty})`).join("; ")}`,
+        playerHandle: contestantHandle,
+        playerMessage: msg,
+        turnNumber: nextTurnNumber,
+        cast: liveCast,
+        history: nextChat.map((c) => ({ speaker: c.speaker, message: c.message })),
       });
-      if (res.ok) {
-        const data = (await res.json()) as CastTurnResponse;
-        setAiSource(data.source);
-        if (data.modelUsed) setModelUsed(data.modelUsed);
-        rubricSamplesRef.current.push(data.rubricSnapshot);
 
-        for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
-          trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
-        }
-        for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
-          threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
-        }
+      if (submittingRef.current) return;
 
-        setChat((prev) => [
-          ...prev,
-          ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message })),
-        ]);
-        studioAudio.play("tick");
+      setTurnsSent(nextTurnNumber);
+      setAiSource(data.source);
+      if (data.modelUsed) setModelUsed(data.modelUsed);
+      rubricSamplesRef.current.push(data.rubricSnapshot);
+      if (data.rubricSnapshot?.note) {
+        setTableNote(data.rubricSnapshot.note);
       }
+
+      for (const [cid, delta] of Object.entries(data.trustDeltas ?? {})) {
+        trustDeltasRef.current[cid] = (trustDeltasRef.current[cid] ?? 0) + delta;
+      }
+      for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
+        threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+      }
+
+      setChat((prev) => [
+        ...prev,
+        ...data.replies.map((r) => ({
+          castId: r.castId,
+          speaker: r.speaker,
+          message: r.message,
+          tone: r.tone,
+        })),
+      ]);
+      studioAudio.play("tick");
     } catch {
-      // Keep conversation moving cleanly
+      if (!submittingRef.current) {
+        // Do not burn the player's turn if an unexpected client failure occurs
+        setChat(prevChat);
+        setDraft(msg);
+        telemetryRef.current.pop();
+      }
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }
 
-  async function handleLockCommand() {
-    if (phase === "submitting" || phase === "done") return;
-    finishedRef.current = true;
+  async function handleLockCommand(fromTimerExpiry = false) {
+    if (submittingRef.current) return;
+    const snap = latestStateRef.current;
+    if (!fromTimerExpiry && snap.turnsSent < 1) return;
+
+    submittingRef.current = true;
     setPhase("submitting");
     studioAudio.play("confirm");
 
     // Check specialty matching and duplicate assignment mistakes
-    const assignedCastIds = Object.values(assignments).filter(Boolean);
+    const assignedCastIds = Object.values(snap.assignments).filter(Boolean);
     const uniqueCount = new Set(assignedCastIds).size;
     let optimalMatches = 0;
 
     for (const task of scenario.tasks) {
-      const cid = assignments[task.id];
-      const member = cast.find((c) => c.id === cid);
+      const cid = snap.assignments[task.id];
+      const member = activeCast.find((c) => c.id === cid);
       if (member && member.specialty === task.optimalSpecialty) {
         optimalMatches += 1;
       }
@@ -190,32 +267,23 @@ export function DeadlockCommandTrial({
     );
 
     const combinedSpeech = [
-      ...chat.filter((c) => c.isPlayer).map((c) => c.message),
-      finalDirective.trim(),
+      ...snap.chat.filter((c) => c.isPlayer).map((c) => c.message),
+      snap.finalDirective.trim(),
     ]
       .filter(Boolean)
       .join(" | ");
 
-    let evalData: EvaluateResponse | null = null;
-    try {
-      const res = await fetch("/api/ai/evaluate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "leadership",
-          promptTitle: scenario.title,
-          promptContext: `${scenario.briefing}. Assigned ${optimalMatches}/3 tasks to optimal specialists with ${uniqueCount}/3 distinct castmates.`,
-          submission: combinedSpeech || "Locked assignments silently without issuing a team command.",
-        }),
-      });
-      if (res.ok) {
-        evalData = (await res.json()) as EvaluateResponse;
-        setAiSource(evalData.source);
-        if (evalData.modelUsed) setModelUsed(evalData.modelUsed);
-      }
-    } catch {
-      // Fallback below
-    }
+    const { data: evalData } = await requestEvaluation({
+      mode: "leadership",
+      promptTitle: scenario.title,
+      promptContext: `${scenario.briefing}. Assigned ${optimalMatches}/3 tasks to optimal specialists with ${uniqueCount}/3 distinct castmates.`,
+      submission: combinedSpeech || "Locked assignments silently without issuing a team command.",
+    });
+
+    const finalAiSource = evalData.source ?? snap.aiSource;
+    const finalModelUsed = evalData.modelUsed ?? snap.modelUsed;
+    setAiSource(finalAiSource);
+    if (finalModelUsed) setModelUsed(finalModelUsed);
 
     const avgChatScore =
       rubricSamplesRef.current.length > 0
@@ -225,8 +293,10 @@ export function DeadlockCommandTrial({
           ) / rubricSamplesRef.current.length
         : 46;
 
-    const commScore = evalData ? evalData.overallScore : Math.round(avgChatScore);
-    const decisivenessBonus = remainingSec >= 45 ? 6 : 0;
+    const rawCommScore = evalData ? evalData.overallScore : Math.round(avgChatScore);
+    const silentPenaltyApplied = snap.turnsSent === 0;
+    const commScore = silentPenaltyApplied ? Math.min(rawCommScore, 30) : rawCommScore;
+    const decisivenessBonus = !silentPenaltyApplied && snap.remainingSec >= 45 ? 6 : 0;
     const rawScore = Math.max(
       15,
       Math.min(98, Math.round(delegationScore * 0.48 + commScore * 0.52 + decisivenessBonus))
@@ -245,15 +315,20 @@ export function DeadlockCommandTrial({
             : `Matched only ${optimalMatches} of 3 tasks to teammates' stated specialties despite clues in the war room.`,
         trialId: "deadlock-command",
       });
-    } else if (evalData?.weaknessDetected || combinedSpeech.split(/\s+/).length < 10) {
+    } else if (
+      silentPenaltyApplied ||
+      evalData.weaknessDetected ||
+      combinedSpeech.split(/\s+/).length < 10
+    ) {
       weaknesses.push({
         id: "unfocused_delegation",
         domain: "leadership",
         title: "Under-communicated command intent",
-        severity: "moderate",
-        evidence:
-          evalData?.weaknessNote ??
-          "Issued minimal verbal alignment to conflicting teammates before locking roles.",
+        severity: silentPenaltyApplied ? "high" : "moderate",
+        evidence: silentPenaltyApplied
+          ? "Timer expired with zero war-room messages sent to align conflicting teammates."
+          : evalData.weaknessNote ??
+            "Issued minimal verbal alignment to conflicting teammates before locking roles.",
         trialId: "deadlock-command",
       });
     }
@@ -277,13 +352,13 @@ export function DeadlockCommandTrial({
         delegationScore,
         commScore,
         optimalMatches,
-        turnsTaken: turnsSent,
+        turnsTaken: snap.turnsSent,
         avgRevisionRatio: fluency.avgRevisionRatio,
       },
       domainContributions: {
         leadership: rawScore,
         social: Math.max(25, Math.min(94, commScore)),
-        pressure: Math.max(25, Math.min(92, remainingSec >= 45 ? 74 : 52)),
+        pressure: Math.max(25, Math.min(92, snap.remainingSec >= 45 && !silentPenaltyApplied ? 74 : 52)),
       },
       telemetry: telemetryRef.current,
       weaknessSignals: weaknesses,
@@ -306,11 +381,11 @@ export function DeadlockCommandTrial({
         devon: (threatDeltasRef.current.devon ?? 0) + (rawScore >= 75 ? 6 : 0),
       },
       highlights: [
-        evalData?.strengthNote ??
-          `Aligned ${optimalMatches} of 3 crisis stations to castmate specialties with ${Math.round(remainingSec)}s left on the clock.`,
+        evalData.strengthNote ??
+          `Aligned ${optimalMatches} of 3 crisis stations to castmate specialties with ${Math.round(snap.remainingSec)}s left on the clock.`,
       ],
-      aiSource: evalData?.source ?? aiSource,
-      modelUsed: evalData?.modelUsed ?? modelUsed,
+      aiSource: finalAiSource,
+      modelUsed: finalModelUsed,
     };
 
     setPhase("done");
@@ -321,7 +396,7 @@ export function DeadlockCommandTrial({
     <TrialShell
       title="Deadlock Command"
       subtitle="Step into a live AI war room, address conflicting teammates, and lock crisis assignments."
-      stepLabel={mode === "gauntlet" ? "Trial 5 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 5 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : 300}
       inRedZone={phase === "active" && remainingSec <= 45}
       progressLabel={`${turnsSent} / 3 command messages`}
@@ -334,8 +409,8 @@ export function DeadlockCommandTrial({
           </div>
           <p className="max-w-2xl text-sm text-ink-muted">
             Listen carefully to what each castmate claims they excel at, issue direct orders or
-            resolve disputes in live chat (up to 3 messages), then lock in one unique castmate per
-            station and a brief final order.
+            resolve disputes in live chat (1 to 3 messages required), then lock in one unique
+            castmate per station and a brief final order.
           </p>
           <button
             type="button"
@@ -349,7 +424,14 @@ export function DeadlockCommandTrial({
         <div className="grid gap-8 lg:grid-cols-12">
           {/* Left: Live AI War-Room Chat */}
           <div className="flex flex-col space-y-4 lg:col-span-7">
-            <div className="text-sm font-semibold text-ink">Live team comms</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-ink">Live team comms</div>
+              {tableNote ? (
+                <span className="truncate text-xs text-ink-muted" title={tableNote}>
+                  Room read: {tableNote}
+                </span>
+              ) : null}
+            </div>
             <div className="max-h-[340px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
               {chat.map((line, idx) => (
                 <div
@@ -360,7 +442,16 @@ export function DeadlockCommandTrial({
                       : "mr-4 bg-panel text-ink"
                   }`}
                 >
-                  <div className="font-semibold text-brass">{line.speaker}</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-brass">{line.speaker}</span>
+                    {line.tone ? (
+                      <span
+                        className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                      >
+                        {line.tone}
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="mt-0.5 text-ink">{line.message}</p>
                 </div>
               ))}
@@ -372,6 +463,7 @@ export function DeadlockCommandTrial({
             <div className="flex gap-2">
               <input
                 type="text"
+                maxLength={500}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -385,7 +477,7 @@ export function DeadlockCommandTrial({
                   }
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    sendWarRoomMessage();
+                    void sendWarRoomMessage();
                   }
                 }}
                 disabled={sending || turnsSent >= 3 || phase !== "active"}
@@ -398,7 +490,7 @@ export function DeadlockCommandTrial({
               />
               <button
                 type="button"
-                onClick={sendWarRoomMessage}
+                onClick={() => void sendWarRoomMessage()}
                 disabled={sending || !draft.trim() || turnsSent >= 3 || phase !== "active"}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-brass bg-brass-dim px-4 py-2.5 text-sm font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian disabled:opacity-40"
               >
@@ -433,7 +525,7 @@ export function DeadlockCommandTrial({
                     }}
                     className="w-full rounded-lg border border-hairline-strong bg-panel px-3 py-2 text-sm text-ink focus:border-brass focus:outline-none"
                   >
-                    {cast.map((member) => (
+                    {activeCast.map((member) => (
                       <option key={member.id} value={member.id}>
                         {member.name} ({member.roleTitle})
                       </option>
@@ -450,6 +542,7 @@ export function DeadlockCommandTrial({
               <textarea
                 id="final-directive"
                 rows={2}
+                maxLength={500}
                 value={finalDirective}
                 onChange={(e) => setFinalDirective(e.target.value)}
                 placeholder="State your timing order and fallback rule before locking..."
@@ -457,11 +550,17 @@ export function DeadlockCommandTrial({
               />
             </div>
 
+            {turnsSent < 1 && phase === "active" ? (
+              <p className="text-xs text-ink-muted">
+                Send at least 1 war-room message before locking team assignments.
+              </p>
+            ) : null}
+
             <button
               type="button"
-              onClick={handleLockCommand}
-              disabled={phase !== "active"}
-              className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
+              onClick={() => void handleLockCommand(false)}
+              disabled={phase !== "active" || turnsSent < 1 || sending}
+              className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:cursor-not-allowed disabled:opacity-50"
             >
               {phase === "submitting" ? "Evaluating command..." : "Lock team assignments"}
             </button>

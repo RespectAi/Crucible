@@ -13,6 +13,8 @@ export interface RedlineTelemetrySummary {
   peakDifficultyTier: number;
   postErrorTiltDrop: number;
   postErrorAccuracy: number;
+  hasRedZoneSamples: boolean;
+  totalActions: number;
 }
 
 export interface PostErrorTiltSummary {
@@ -248,17 +250,36 @@ export function buildWeaknessFromFluency(
 
 export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTelemetrySummary {
   const actions = events.filter((e) => e.type === "fault_action");
+
+  if (actions.length === 0) {
+    return {
+      baselineAccuracy: 0,
+      redZoneAccuracy: 0,
+      accuracyDecay: 0,
+      avgReactionMs: 0,
+      panicMisclicks: 0,
+      resolvedCount: 0,
+      criticalSavedRate: 0,
+      difficultyAdjustedScore: 0,
+      peakDifficultyTier: 1.0,
+      postErrorTiltDrop: 0,
+      postErrorAccuracy: 0,
+      hasRedZoneSamples: false,
+      totalActions: 0,
+    };
+  }
+
   const baseline = actions.filter((e) => !e.inRedZone);
   const redZone = actions.filter((e) => e.inRedZone);
+  const hasRedZoneSamples = redZone.length > 0;
 
   const baselineAcc =
     baseline.length > 0
       ? (baseline.filter((e) => e.correct).length / baseline.length) * 100
-      : 70;
-  const redZoneAcc =
-    redZone.length > 0
-      ? (redZone.filter((e) => e.correct).length / redZone.length) * 100
-      : baselineAcc;
+      : 0;
+  const redZoneAcc = hasRedZoneSamples
+    ? (redZone.filter((e) => e.correct).length / redZone.length) * 100
+    : baselineAcc;
 
   const reactions = actions
     .map((e) => e.reactionMs)
@@ -266,7 +287,7 @@ export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTeleme
   const avgReactionMs =
     reactions.length > 0
       ? Math.round(reactions.reduce((sum, n) => sum + n, 0) / reactions.length)
-      : 1800;
+      : 0;
 
   const panicMisclicks = actions.filter(
     (e) => !e.correct && typeof e.reactionMs === "number" && e.reactionMs < 650
@@ -290,7 +311,7 @@ export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTeleme
   return {
     baselineAccuracy: Math.round(baselineAcc),
     redZoneAccuracy: Math.round(redZoneAcc),
-    accuracyDecay: Math.round(baselineAcc - redZoneAcc),
+    accuracyDecay: hasRedZoneSamples ? Math.round(baselineAcc - redZoneAcc) : 0,
     avgReactionMs,
     panicMisclicks,
     resolvedCount: actions.filter((e) => e.correct).length,
@@ -299,6 +320,8 @@ export function analyzeRedlineTelemetry(events: TelemetryEvent[]): RedlineTeleme
     peakDifficultyTier: irtSummary.peakDifficultyTier,
     postErrorTiltDrop: tilt.tiltDrop,
     postErrorAccuracy: tilt.postErrorAccuracy,
+    hasRedZoneSamples,
+    totalActions: actions.length,
   };
 }
 
@@ -323,6 +346,9 @@ export function analyzeHiddenRuleTelemetry(events: TelemetryEvent[]): HiddenRule
 
   for (const move of moves) {
     if (move.meta?.justShifted === true) {
+      if (awaitingRecovery) {
+        shiftLags.push(Math.max(movesSinceShift, 5));
+      }
       awaitingRecovery = true;
       movesSinceShift = 0;
     }

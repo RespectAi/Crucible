@@ -14,7 +14,7 @@ export const TRIAL_REGISTRY: TrialDefinition[] = [
     usesAI: false,
     paradigm: "Triage cognition & dual-task stress decay",
     briefing:
-      "Six studio subsystems are throwing live faults alongside false alarms. Match each genuine fault to its required fix using the randomized protocol key, prioritize Critical alerts first, and ignore Sensor Ghosts. Watch how you hold up when the final 15 seconds turn crimson.",
+      "Six studio subsystems are throwing live faults alongside false alarms. Match each genuine fault to its required fix using the randomized protocol key, prioritize Critical alerts first, and dismiss Sensor Ghosts instead of firing real fixes at them. Watch how you hold up when the final 15 seconds turn crimson.",
   },
   {
     id: "hidden-rule",
@@ -42,7 +42,7 @@ export const TRIAL_REGISTRY: TrialDefinition[] = [
     usesAI: false,
     paradigm: "Combinatorial deduction (The Devil's Plan)",
     briefing:
-      "Deduce the unique 4-symbol vault sequence using interlocking starter clues and up to 5 live diagnostic probes. Systematic elimination beats rushed guessing.",
+      "Deduce the unique 4-symbol vault sequence using interlocking starter clues and up to 6 live diagnostic probes. Systematic elimination beats rushed guessing.",
   },
   {
     id: "bribe-floor",
@@ -87,7 +87,7 @@ export const TRIAL_REGISTRY: TrialDefinition[] = [
       "Someone at this table is quietly lining up votes against you based on your moves from earlier trials. Interrogate the cast in live conversation, name the hidden saboteur, and deliver a closing pitch persuasive enough to lock in a majority.",
   },
 
-  // 5 Skill Arena Deep-Dive Trials
+  // 6 Skill Arena Deep-Dive Trials
   {
     id: "sequence-echo",
     mode: "arena",

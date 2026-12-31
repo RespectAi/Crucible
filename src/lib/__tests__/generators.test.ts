@@ -48,6 +48,9 @@ describe("procedural trial generators", () => {
 
     expect(new Set(p1.secret).size).toBe(4);
     expect(p1.starterClues).toHaveLength(3);
+    expect(p1.clueSpecs).toHaveLength(3);
+    expect(p1.initialCandidateCount).toBeGreaterThan(0);
+    expect(p1.initialCandidateCount).toBeLessThanOrEqual(360);
     expect(evaluateCipherGuess(p1.secret, p1.secret)).toEqual({ exact: 4, misplaced: 0 });
 
     const rotated = [p1.secret[1], p1.secret[2], p1.secret[3], p1.secret[0]];
@@ -55,12 +58,14 @@ describe("procedural trial generators", () => {
     expect(p1.secret.join(",")).not.toBe(p2.secret.join(","));
   });
 
-  it("generates 8 Bribe Floor rounds with dilemma splits on rounds 3, 5, 7", () => {
+  it("generates 8 Bribe Floor rounds with dilemma splits on rounds 3, 5, 7 and framing pair on 2 & 6", () => {
     const rounds = generateBribeFloorRounds("bribe-seed-99");
     expect(rounds).toHaveLength(8);
     expect(rounds[2].options).toHaveLength(3);
     expect(rounds[4].options).toHaveLength(3);
     expect(rounds[6].options).toHaveLength(3);
+    expect(rounds[1].framingTag).toBe("gain_frame");
+    expect(rounds[5].framingTag).toBe("loss_frame");
   });
 
   it("generates valid Skill Arena procedural scenarios", () => {
@@ -70,13 +75,19 @@ describe("procedural trial generators", () => {
 
     const alibis = generateAlibiCases("obs-1");
     expect(alibis).toHaveLength(5);
-    for (const c of alibis) {
+    const cleanCases = alibis.filter((c) => c.isCleanAlibi);
+    const dirtyCases = alibis.filter((c) => !c.isCleanAlibi);
+    expect(cleanCases).toHaveLength(1);
+    expect(dirtyCases).toHaveLength(4);
+    expect(cleanCases[0].fields.filter((f) => f.isContradiction)).toHaveLength(0);
+    for (const c of dirtyCases) {
       const contradictions = c.fields.filter((f) => f.isContradiction);
       expect(contradictions.length).toBeGreaterThanOrEqual(1);
     }
 
     const temp = generateTemptationConfig("pat-1");
     expect(temp.pulses).toHaveLength(4);
+    expect(temp.trapPulses).toHaveLength(3);
     expect(temp.decoys).toHaveLength(4);
 
     const cast = createSeasonCast("da-cast");

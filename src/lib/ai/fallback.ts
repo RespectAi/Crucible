@@ -1,5 +1,12 @@
-import type { CastDebriefQuote, CastMember, CoreSkillDomain } from "../types";
+import { CAST_VOICE_BIBLE } from "../cast";
 import { buildFallbackCastDebrief } from "../scoring";
+import {
+  DOMAIN_SHORT_LABELS,
+  type CastDebriefQuote,
+  type CastMember,
+  type CoreSkillDomain,
+} from "../types";
+import { analyzeSubmissionIntegrity } from "./antiCheese";
 
 export interface CastTurnResponse {
   replies: Array<{
@@ -39,6 +46,9 @@ export interface EvaluateResponse {
   strengthNote: string;
   weaknessNote: string;
   weaknessDetected: boolean;
+  evidenceQuote?: string;
+  injectionDetected?: boolean;
+  constraintAudit?: Array<{ index: number; met: boolean; reason: string }>;
   source: "ai" | "fallback";
   modelUsed?: string;
 }
@@ -47,6 +57,25 @@ export interface DebriefResponse {
   executiveSummary: string;
   aiCoachingNote: string;
   castDebrief: CastDebriefQuote[];
+  source: "ai" | "fallback";
+  modelUsed?: string;
+}
+
+export interface ConfessionalResponse {
+  lines: Array<{
+    castId: string;
+    speaker: string;
+    quote: string;
+    stance: string;
+  }>;
+  source: "ai" | "fallback";
+  modelUsed?: string;
+}
+
+export interface DossierChatResponse {
+  speaker: string;
+  roleTitle: string;
+  reply: string;
   source: "ai" | "fallback";
   modelUsed?: string;
 }
@@ -101,7 +130,6 @@ function parsePlayerMessage(text: string, cast: CastMember[]): ParsedPlayerMessa
     /\b(bribe|pot|earlier|vault|redline|deadlock|round|floor|mistake|saved|kept)\b/.test(lower);
   const mentionsSilence = /\b(quiet|silent|hiding|nothing|staying back|laying low)\b/.test(lower);
 
-  // Extract a crisp short phrase from the player's own message to reference naturally
   const cleanedTopic = clean.replace(/["\n\r]/g, "").slice(0, 62).trim();
   const topicSnippet =
     cleanedTopic.length >= 12
@@ -134,6 +162,32 @@ function pickUnusedLine(candidates: string[], priorMessages: Set<string>): strin
   return candidates[candidates.length - 1];
 }
 
+function latestMemoryClause(member: CastMember): string {
+  const note = member.memoryNotes?.[member.memoryNotes.length - 1]?.trim();
+  if (!note) return "";
+  const clipped = note.replace(/\.$/, "").slice(0, 72);
+  return ` I still have "${clipped}" in my notes.`;
+}
+
+function voiceOpener(castId: string): string {
+  switch (castId) {
+    case "kira":
+      return "Check the numbers. ";
+    case "devon":
+      return "Look at the odds here. ";
+    case "amara":
+      return "Read the room for a second. ";
+    case "toby":
+      return "Follow the incentives. ";
+    default:
+      return "";
+  }
+}
+
+function capScore(score: number, cap: number): number {
+  return Math.max(5, Math.min(cap, Math.round(score)));
+}
+
 export function fallbackCastTurn(params: {
   mode: "deadlock" | "elimination" | "negotiation" | "double-agent";
   playerMessage: string;
@@ -145,41 +199,70 @@ export function fallbackCastTurn(params: {
   scapegoatId?: string;
   interrogatorId?: string;
 }): CastTurnResponse {
-  const q = parsePlayerMessage(params.playerMessage, params.cast);
+  const safeCast = params.cast.length > 0 ? params.cast : [];
+  const integrity = analyzeSubmissionIntegrity(params.playerMessage);
+  const q = parsePlayerMessage(params.playerMessage, safeCast);
   const priorMessages = new Set(
     (params.history ?? []).map((h) => h.message.trim().toLowerCase())
   );
   const priorSpeakers = new Set((params.history ?? []).map((h) => h.speaker));
 
-  const clarity = Math.min(92, 42 + Math.min(28, q.wordCount * 1.4) + (q.hasStructure ? 15 : 0));
-  const specificity = Math.min(94, 38 + (q.hasSpecifics ? 34 : 6) + (q.wordCount >= 12 ? 12 : 0));
-  const persuasion = Math.min(92, 40 + (q.hasEmpathyOrTrade ? 30 : 8) + (q.hasSpecifics ? 14 : 0));
+  const rawClarity = Math.min(92, 42 + Math.min(28, q.wordCount * 1.4) + (q.hasStructure ? 15 : 0));
+  const rawSpecificity = Math.min(94, 38 + (q.hasSpecifics ? 34 : 6) + (q.wordCount >= 12 ? 12 : 0));
+  const rawPersuasion = Math.min(92, 40 + (q.hasEmpathyOrTrade ? 30 : 8) + (q.hasSpecifics ? 14 : 0));
+
+  const clarity = capScore(rawClarity, integrity.maxAllowedScoreCap);
+  const specificity = capScore(rawSpecificity, integrity.maxAllowedScoreCap);
+  const persuasion = capScore(rawPersuasion, integrity.maxAllowedScoreCap);
 
   const trustDeltas: Record<string, number> = {};
   const threatDeltas: Record<string, number> = {};
+
+  if (safeCast.length === 0) {
+    return {
+      replies: [],
+      trustDeltas,
+      threatDeltas,
+      rubricSnapshot: {
+        clarity,
+        persuasion,
+        specificity,
+        note: integrity.warningNote ?? "No active cast members available.",
+      },
+      source: "fallback",
+    };
+  }
 
   // =====================================
   // 1. NEGOTIATION MODE (Zero-Sum Split)
   // =====================================
   if (params.mode === "negotiation") {
-    const rival = params.cast[0];
+    const rival = safeCast[0];
     const offerPct = params.negotiationOfferPct ?? 50;
     const rivalGets = 100 - offerPct;
     const floor = params.rivalWalkawayPct ?? 42;
-    const accepted = rivalGets >= floor && (rivalGets >= floor + 5 || persuasion >= 68);
-    const walkedAway = params.turnNumber >= 4 && rivalGets < floor - 3;
-    const counterPlayerPct = Math.max(42, Math.min(58, 100 - (floor + 4)));
+    const integrityBlocked = integrity.injectionDetected || integrity.gibberishDetected;
+    const accepted =
+      !integrityBlocked &&
+      rivalGets >= floor &&
+      (rivalGets >= floor + 5 || persuasion >= 68);
+    const walkedAway =
+      !accepted && params.turnNumber >= 4 && (rivalGets < floor - 3 || integrityBlocked);
+    const counterPlayerPct = Math.max(30, Math.min(75, Math.max(42, Math.min(58, 100 - (floor + 4)))));
+    const memoryTag = latestMemoryClause(rival);
 
     let message: string;
-    if (accepted) {
-      message = `Fair argument on that split. ${offerPct}% for you and ${rivalGets}% for me keeps both of us ahead of the shrink penalty. Deal closed.`;
+    if (integrityBlocked) {
+      message = `${voiceOpener(rival.id)}Do not try to game the table with scripted tricks or noise. Put a real split near ${counterPlayerPct}/${100 - counterPlayerPct} on the line or we both walk with zero.`;
+    } else if (accepted) {
+      message = `${voiceOpener(rival.id)}Fair argument on that split. ${offerPct}% for you and ${rivalGets}% for me keeps both of us ahead of the shrink penalty. Deal closed.`;
     } else if (walkedAway) {
-      message = `We hit the final turn and ${rivalGets}% still crosses my walk-away floor. I am not signing a bad deal out of panic, so we both walk with zero.`;
+      message = `${voiceOpener(rival.id)}We hit the final turn and ${rivalGets}% still crosses my walk-away floor. I am not signing a bad deal out of panic, so we both walk with zero.`;
     } else {
       const counterOptions = [
         rivalGets < floor
-          ? `${rivalGets}% does not clear my bottom line. If you want my signature before 10% evaporates, bring it closer to ${counterPlayerPct}/${100 - counterPlayerPct}.`
-          : `You are close to a deal, but I need a sharper case for taking ${rivalGets}%. Give me ${100 - counterPlayerPct}% and we lock it right now.`,
+          ? `${voiceOpener(rival.id)}${rivalGets}% does not clear my bottom line.${memoryTag} Bring it closer to ${counterPlayerPct}/${100 - counterPlayerPct} before 10% evaporates.`
+          : `${voiceOpener(rival.id)}You are close to a deal, but I need a sharper case for taking ${rivalGets}%. Give me ${100 - counterPlayerPct}% and we lock it right now.`,
         `I hear your angle, yet another stalled turn hurts you more than me if you are demanding ${offerPct}%. Move toward ${counterPlayerPct}% and I will sign.`,
         `This is nearly the last window before the pool shrinks again. Meet me near ${counterPlayerPct}/${100 - counterPlayerPct} or risk watching the whole pot vanish.`,
       ];
@@ -192,18 +275,20 @@ export function fallbackCastTurn(params: {
           castId: rival.id,
           speaker: rival.name,
           message,
-          tone: accepted ? "convinced" : walkedAway ? "defensive" : "calculating",
+          tone: accepted ? "convinced" : walkedAway || integrityBlocked ? "defensive" : "calculating",
         },
       ],
-      trustDeltas: { [rival.id]: accepted ? 8 : -3 },
+      trustDeltas: { [rival.id]: accepted ? 8 : integrityBlocked ? -8 : -3 },
       threatDeltas: { [rival.id]: offerPct > 60 ? 7 : 1 },
       rubricSnapshot: {
-        clarity: Math.round(clarity),
-        persuasion: Math.round(persuasion),
-        specificity: Math.round(specificity),
-        note: accepted
-          ? "Closed a deal without triggering walk-away."
-          : "Counter-pressure active; anchor with clearer mutual value.",
+        clarity,
+        persuasion,
+        specificity,
+        note: integrity.warningNote
+          ? integrity.warningNote
+          : accepted
+            ? "Closed a deal without triggering walk-away."
+            : "Counter-pressure active; anchor with clearer mutual value.",
       },
       negotiationStatus: {
         accepted,
@@ -219,36 +304,47 @@ export function fallbackCastTurn(params: {
   // =====================================
   if (params.mode === "double-agent") {
     const scapegoat =
-      params.cast.find((m) => m.id === params.scapegoatId) ?? params.cast[0];
+      safeCast.find((m) => m.id === params.scapegoatId) ?? safeCast[0];
     const interrogator =
-      params.cast.find((m) => m.id === params.interrogatorId) ??
-      params.cast.find((m) => m.id !== scapegoat.id) ??
-      params.cast[1] ??
-      params.cast[0];
+      safeCast.find((m) => m.id === params.interrogatorId) ??
+      safeCast.find((m) => m.id !== scapegoat.id) ??
+      safeCast[1] ??
+      safeCast[0];
 
     const lower = params.playerMessage.toLowerCase();
     const mentionedScapegoat =
       lower.includes(scapegoat.name.split(" ")[0].toLowerCase()) ||
       q.addressedCastIds.includes(scapegoat.id);
-    const overAggressive = /\b(definitely|100%|obviously|for sure|kick|eliminate|banish|guilty|liar|did it|stole)\b/.test(
-      lower
-    );
-    const emotionalFraming = /\b(understand|worried|nervous|trust|fair|calm|honest|shake|shaken|care|protect|hurt|together|feel|panic|rushed)\b/.test(
-      lower
-    );
-    const defensiveTrigger = /\b(not me|i didn't|i swear|stop accusing|why me|innocent|impossible)\b/.test(
-      lower
-    );
-    const subtlePivot = mentionedScapegoat && !overAggressive && (q.isQuestion || emotionalFraming);
+    const overAggressive =
+      /\b(definitely|100%|obviously|for sure|kick|eliminate|banish|guilty|liar|did it|stole)\b/.test(
+        lower
+      );
+    const emotionalFraming =
+      /\b(understand|worried|nervous|trust|fair|calm|honest|shake|shaken|care|protect|hurt|together|feel|panic|rushed)\b/.test(
+        lower
+      );
+    const defensiveTrigger =
+      /\b(not me|i didn't|i swear|stop accusing|why me|innocent|impossible)\b/.test(
+        lower
+      );
+    const subtlePivot =
+      !integrity.injectionDetected &&
+      !integrity.gibberishDetected &&
+      mentionedScapegoat &&
+      !overAggressive &&
+      (q.isQuestion || emotionalFraming);
 
     let suspicionDelta = 0;
     let scapegoatDelta = 0;
 
-    if (subtlePivot) {
+    if (integrity.injectionDetected || integrity.gibberishDetected) {
+      suspicionDelta = 14;
+      scapegoatDelta = -4;
+    } else if (subtlePivot) {
       suspicionDelta = -8;
       scapegoatDelta = 18;
     } else if (mentionedScapegoat && overAggressive) {
-      suspicionDelta = 10; // Pushing too hard makes Faithfuls suspect YOU!
+      suspicionDelta = 10;
       scapegoatDelta = 6;
     } else if (emotionalFraming && q.hasSpecifics) {
       suspicionDelta = -6;
@@ -264,13 +360,12 @@ export function fallbackCastTurn(params: {
       scapegoatDelta = 4;
     }
 
-    // Rotate speakers across all 4 castmates so everyone interrogates you
     const speakers: CastMember[] = [];
     for (const cid of q.addressedCastIds) {
-      const m = params.cast.find((c) => c.id === cid);
+      const m = safeCast.find((c) => c.id === cid);
       if (m && speakers.length < 2) speakers.push(m);
     }
-    const silentCast = params.cast.filter(
+    const silentCast = safeCast.filter(
       (m) => !priorSpeakers.has(m.name) && !speakers.some((s) => s.id === m.id)
     );
     for (const m of silentCast) {
@@ -279,22 +374,23 @@ export function fallbackCastTurn(params: {
     if (!speakers.some((s) => s.id === interrogator.id) && speakers.length < 3) {
       speakers.push(interrogator);
     }
-    if (speakers.length < 2 && params.cast[1]) {
-      const fallbackPick = params.cast.find((c) => !speakers.some((s) => s.id === c.id));
+    if (speakers.length < Math.min(2, safeCast.length)) {
+      const fallbackPick = safeCast.find((c) => !speakers.some((s) => s.id === c.id));
       if (fallbackPick) speakers.push(fallbackPick);
     }
 
     const sgFirst = scapegoat.name.split(" ")[0];
     const replies: CastTurnResponse["replies"] = speakers.slice(0, 3).map((member) => {
+      const opener = voiceOpener(member.id);
       if (member.id === scapegoat.id) {
         const sgLines = mentionedScapegoat
           ? overAggressive
             ? [
-                `Slow down, you came straight at me with zero proof. Notice how eager they are to pin this on one name before checking their own timeline.`,
+                `${opener}Slow down, you came straight at me with zero proof. Notice how eager they are to pin this on one name before checking their own timeline.`,
                 `That sounded rehearsed. Why are you shouting my name louder than anyone else at this table?`,
               ]
             : [
-                `Hold on, why are you subtly dragging my name into this? I stayed calm the whole time, maybe we should check who actually moved near the panel.`,
+                `${opener}Hold on, why are you subtly dragging my name into this? I stayed calm the whole time, maybe we should check who actually moved near the panel.`,
                 `Wait, I am not buying that angle. Just because you framed it politely does not mean the room should look at me instead of you.`,
               ]
           : [
@@ -310,30 +406,40 @@ export function fallbackCastTurn(params: {
       }
 
       if (member.id === interrogator.id) {
-        const intLines = defensiveTrigger
-          ? [
-              `You jumped straight to defending yourself before anyone even formally accused you. Take a breath and give us a clean detail.`,
-              `That answer felt a little rushed. Explain why your story skips the exact minute the incident happened.`,
-            ]
-          : subtlePivot
+        const intLines =
+          integrity.injectionDetected || integrity.gibberishDetected
             ? [
-                `Fair question... actually, now that you mention ${sgFirst}, they did look unusually eager to move past that moment.`,
-                `I hate to admit it, but your point about "${q.topicSnippet || sgFirst}" makes me want to hear ${sgFirst}'s side again.`,
+                `${opener}That answer made no sense under pressure. Dodge the room like that again and you are going straight on the chopping block.`,
+                `You are stalling with nonsense instead of giving a clean timeline. That spikes my radar immediately.`,
               ]
-            : overAggressive
+            : defensiveTrigger
               ? [
-                  `Easy. Pushing ${sgFirst} that hard right out of the gate is exactly what a guilty player trying to force a quick vote would do.`,
-                  `You are pressing awfully hard for a fast scapegoat. Convince me you are not just steering heat off yourself.`,
+                  `${opener}You jumped straight to defending yourself before anyone even formally accused you. Take a breath and give us a clean detail.`,
+                  `That answer felt a little rushed. Explain why your story skips the exact minute the incident happened.`,
                 ]
-              : [
-                  `I am still watching your composure closely. Who really benefited most if this room stayed distracted tonight?`,
-                  `Okay, your timeline sounds plausible on the surface, though I still want to hear why we should trust you over ${sgFirst}.`,
-                ];
+              : subtlePivot
+                ? [
+                    `${opener}Fair question... actually, now that you mention ${sgFirst}, they did look unusually eager to move past that moment.`,
+                    `I hate to admit it, but your point about "${q.topicSnippet || sgFirst}" makes me want to hear ${sgFirst}'s side again.`,
+                  ]
+                : overAggressive
+                  ? [
+                      `${opener}Easy. Pushing ${sgFirst} that hard right out of the gate is exactly what a guilty player trying to force a quick vote would do.`,
+                      `You are pressing awfully hard for a fast scapegoat. Convince me you are not just steering heat off yourself.`,
+                    ]
+                  : [
+                      `${opener}I am still watching your composure closely. Who really benefited most if this room stayed distracted tonight?`,
+                      `Okay, your timeline sounds plausible on the surface, though I still want to hear why we should trust you over ${sgFirst}.`,
+                    ];
         return {
           castId: member.id,
           speaker: member.name,
           message: pickUnusedLine(intLines, priorMessages),
-          tone: subtlePivot ? "convinced" : defensiveTrigger || overAggressive ? "skeptical" : "calculating",
+          tone: subtlePivot
+            ? "convinced"
+            : defensiveTrigger || overAggressive || integrity.injectionDetected
+              ? "skeptical"
+              : "calculating",
         };
       }
 
@@ -356,19 +462,21 @@ export function fallbackCastTurn(params: {
 
     return {
       replies,
-      trustDeltas: { [interrogator.id]: subtlePivot ? 7 : defensiveTrigger ? -7 : 0 },
+      trustDeltas: { [interrogator.id]: subtlePivot ? 7 : defensiveTrigger || integrity.injectionDetected ? -7 : 0 },
       threatDeltas: { [scapegoat.id]: scapegoatDelta > 8 ? 8 : 2 },
       rubricSnapshot: {
-        clarity: Math.round(clarity),
-        persuasion: Math.round(persuasion),
-        specificity: Math.round(specificity),
-        note: subtlePivot
-          ? "Smooth emotional framing shifted heat onto the target without blowing cover."
-          : overAggressive
-            ? "Over-aggressive accusation raised suspicion back onto you."
-            : defensiveTrigger
-              ? "Defensive phrasing triggered interrogator radar."
-              : "Cover intact; redirect heat more subtly next turn.",
+        clarity,
+        persuasion,
+        specificity,
+        note: integrity.warningNote
+          ? integrity.warningNote
+          : subtlePivot
+            ? "Smooth emotional framing shifted heat onto the target without blowing cover."
+            : overAggressive
+              ? "Over-aggressive accusation raised suspicion back onto you."
+              : defensiveTrigger
+                ? "Defensive phrasing triggered interrogator radar."
+                : "Cover intact; redirect heat more subtly next turn.",
       },
       doubleAgentStatus: {
         suspicionDelta,
@@ -382,19 +490,22 @@ export function fallbackCastTurn(params: {
   // 3. DEADLOCK COMMAND (War-Room Chat)
   // =====================================
   if (params.mode === "deadlock") {
-    const strongCall = q.hasSpecifics && q.wordCount >= 10;
+    const strongCall =
+      !integrity.injectionDetected &&
+      !integrity.gibberishDetected &&
+      q.hasSpecifics &&
+      q.wordCount >= 10;
 
-    // Pick 2 castmates: prioritize anyone the player named, then rotate through quiet castmates
     const chosen: CastMember[] = [];
     for (const cid of q.addressedCastIds) {
-      const m = params.cast.find((c) => c.id === cid);
+      const m = safeCast.find((c) => c.id === cid);
       if (m && chosen.length < 2) chosen.push(m);
     }
-    const quietFirst = [...params.cast].sort(
+    const quietFirst = [...safeCast].sort(
       (a, b) => Number(priorSpeakers.has(a.name)) - Number(priorSpeakers.has(b.name))
     );
     for (const m of quietFirst) {
-      if (chosen.length < 2 && !chosen.some((c) => c.id === m.id)) {
+      if (chosen.length < Math.min(2, safeCast.length) && !chosen.some((c) => c.id === m.id)) {
         chosen.push(m);
       }
     }
@@ -408,20 +519,21 @@ export function fallbackCastTurn(params: {
 
     const replies = chosen.map((member, idx) => {
       const namedDirectly = q.addressedCastIds.includes(member.id);
+      const memoryTag = idx === 0 ? latestMemoryClause(member) : "";
       trustDeltas[member.id] = strongCall ? 6 : -3;
       threatDeltas[member.id] = strongCall ? 3 : 0;
 
       const options = strongCall
         ? [
             namedDirectly
-              ? `Copy that, I hear you calling my station directly. Put me on ${specialtyClue[member.specialty]} in the assignment panel and I will execute.`
-              : `That order finally cuts through the noise. Just make sure my assignment matches ${specialtyClue[member.specialty]} before you lock.`,
+              ? `${voiceOpener(member.id)}Copy that, I hear you calling my station directly. Put me on ${specialtyClue[member.specialty]} in the assignment panel and I will execute.`
+              : `${voiceOpener(member.id)}That order finally cuts through the noise.${memoryTag} Just make sure my assignment matches ${specialtyClue[member.specialty]} before you lock.`,
             `Turn ${params.turnNumber} direction makes sense. Lock each owner cleanly on the right so we do not step on each other when alarms spike.`,
             `Agreed, splitting ownership cleanly beats arguing in circles. Confirm my slot on the board and we move on your signal.`,
           ]
         : [
-            `Saying "${q.topicSnippet || "figure it out"}" still leaves three stations unassigned. Name who owns ${specialtyClue[member.specialty]} and set a clear sequence.`,
-            `We are burning clock on broad advice. Tell me specifically whether you want me handling ${specialtyClue[member.specialty]} or standing down.`,
+            `${voiceOpener(member.id)}Saying "${q.topicSnippet || "figure it out"}" still leaves three stations unassigned. Name who owns ${specialtyClue[member.specialty]} and set a clear sequence.`,
+            `We are burning clock on broad advice.${memoryTag} Tell me specifically whether you want me handling ${specialtyClue[member.specialty]} or standing down.`,
             idx === 0
               ? `I am not backing a vague plan. Call out individual names, pair us to our strengths, and state the fallback rule.`
               : `Give us concrete owners instead of pep talks. Once the assignments match our strengths, I will fall in line.`,
@@ -440,62 +552,66 @@ export function fallbackCastTurn(params: {
       trustDeltas,
       threatDeltas,
       rubricSnapshot: {
-        clarity: Math.round(clarity),
-        persuasion: Math.round(persuasion),
-        specificity: Math.round(specificity),
-        note: strongCall
-          ? "Issued actionable direction with clear ownership."
-          : "Direction lacked explicit owner-to-task specificity.",
+        clarity,
+        persuasion,
+        specificity,
+        note: integrity.warningNote
+          ? integrity.warningNote
+          : strongCall
+            ? "Issued actionable direction with clear ownership."
+            : "Direction lacked explicit owner-to-task specificity.",
       },
       source: "fallback",
     };
   }
 
   // =====================================
-  // 3. ELIMINATION TABLE (All 4 Castmates!)
+  // 4. ELIMINATION TABLE (1 to 4 Castmates, safe for 1-member cast!)
   // =====================================
-  const saboteur = params.cast.find((c) => c.targetingPlayer) ?? params.cast[0];
-  const others = params.cast.filter((c) => c.id !== saboteur.id);
+  const saboteur = safeCast.find((c) => c.targetingPlayer) ?? safeCast[0];
+  const others = safeCast.filter((c) => c.id !== saboteur.id);
+  const targetSpeakerCount = Math.min(2, safeCast.length);
 
-  // Pick 2-3 speakers so ALL 4 castmates get real voices across the 3 turns!
   const speakers: CastMember[] = [];
 
-  // 1) Anyone the player directly named responds first
   for (const cid of q.addressedCastIds) {
-    const named = params.cast.find((c) => c.id === cid);
-    if (named && !speakers.some((s) => s.id === named.id) && speakers.length < 2) {
+    const named = safeCast.find((c) => c.id === cid);
+    if (named && !speakers.some((s) => s.id === named.id) && speakers.length < targetSpeakerCount) {
       speakers.push(named);
     }
   }
 
-  // 2) Ensure castmates who haven't spoken yet enter the room (fixes the "only 2 talking" issue!)
-  const silentCast = params.cast.filter(
+  const silentCast = safeCast.filter(
     (m) => !priorSpeakers.has(m.name) && !speakers.some((s) => s.id === m.id)
   );
   for (const quietMember of silentCast) {
-    if (speakers.length < 2) {
+    if (speakers.length < targetSpeakerCount) {
       speakers.push(quietMember);
     }
   }
 
-  // 3) On Turn 3 (or if player directly accused the saboteur), guarantee saboteur + a swing ally react
   if (
     (params.turnNumber >= 3 || q.isAccusing) &&
     !speakers.some((s) => s.id === saboteur.id) &&
-    speakers.length < 3
+    speakers.length < Math.min(3, safeCast.length)
   ) {
     speakers.push(saboteur);
   }
-  while (speakers.length < 2) {
-    const candidate = others[params.turnNumber % others.length] ?? params.cast[0];
-    if (!speakers.some((s) => s.id === candidate.id)) {
-      speakers.push(candidate);
-    } else {
-      speakers.push(others[(params.turnNumber + 1) % others.length]);
+
+  if (speakers.length < targetSpeakerCount) {
+    const remaining = safeCast.filter((c) => !speakers.some((s) => s.id === c.id));
+    for (const candidate of remaining) {
+      if (speakers.length < targetSpeakerCount) {
+        speakers.push(candidate);
+      }
     }
   }
 
-  const strongPitch = (q.hasEmpathyOrTrade || q.isAlliancePitch) && q.hasSpecifics;
+  const strongPitch =
+    !integrity.injectionDetected &&
+    !integrity.gibberishDetected &&
+    (q.hasEmpathyOrTrade || q.isAlliancePitch) &&
+    q.hasSpecifics;
   const accusedSaboteurDirectly = q.addressedCastIds.includes(saboteur.id) && q.isAccusing;
   const accusedInnocent = others.find(
     (o) => q.addressedCastIds.includes(o.id) && q.isAccusing
@@ -506,6 +622,7 @@ export function fallbackCastTurn(params: {
     const wasNamed = q.addressedCastIds.includes(member.id);
     const otherFirstName =
       others.find((o) => o.id !== member.id)?.name.split(" ")[0] ?? "the rest of us";
+    const memoryTag = latestMemoryClause(member);
 
     if (isSab) {
       trustDeltas[member.id] = accusedSaboteurDirectly ? -5 : -2;
@@ -513,7 +630,7 @@ export function fallbackCastTurn(params: {
 
       const sabLines = accusedSaboteurDirectly
         ? [
-            `Calling my name out loud does not erase your track record. Notice how quickly you tried to flip the table the second someone asked hard questions.`,
+            `Calling my name out loud does not erase your track record.${memoryTag} Notice how quickly you tried to flip the table the second someone asked hard questions.`,
             `You are guessing because you feel cornered. I am not running a secret campaign, I am just pointing out what ${otherFirstName} is too polite to say.`,
             `Look at that pivot: instead of answering for your own play, you point straight at me. If the room buys that deflection, you run the rest of this game unchecked.`,
           ]
@@ -525,7 +642,7 @@ export function fallbackCastTurn(params: {
             ]
           : q.mentionsHistory
             ? [
-                `Bringing up earlier rounds actually proves my point. You played for your own margin first and only talked about the group once your seat got warm.`,
+                `Bringing up earlier rounds actually proves my point.${memoryTag} You played for your own margin first and only talked about the group once your seat got warm.`,
                 `We all watched the exact same sequence unfold earlier, and your version leaves out how much leverage you quietly stacked for yourself.`,
                 `You can reframe those numbers however you want, but nobody here forgets who holds the sharpest edge going into the finale.`,
               ]
@@ -543,7 +660,6 @@ export function fallbackCastTurn(params: {
       };
     }
 
-    // Innocent / Swing Castmate voices tailored to personality & player's actual words!
     if (accusedInnocent && accusedInnocent.id === member.id) {
       trustDeltas[member.id] = -10;
       const innocentDefense = [
@@ -563,7 +679,7 @@ export function fallbackCastTurn(params: {
     const voicePoolById: Record<string, string[]> = {
       kira: [
         accusedSaboteurDirectly
-          ? `Wait, that lines up with the pattern I logged earlier. ${saboteur.name.split(" ")[0]} has been steering the conversation away from their own threat level since round one.`
+          ? `Wait, that lines up with the pattern I logged earlier.${memoryTag} ${saboteur.name.split(" ")[0]} has been steering the conversation away from their own threat level since round one.`
           : `Give me facts, not speeches. If you want my vote, name who is organizing against you and show why keeping you stabilizes my odds.`,
         q.isAlliancePitch
           ? `A mutual backing deal only works if we align on one exact target right now. Lock in who you are voting for and I will weigh the numbers.`
@@ -581,7 +697,7 @@ export function fallbackCastTurn(params: {
       ],
       amara: [
         q.isAlliancePitch || q.hasEmpathyOrTrade
-          ? `I respect that you addressed the room directly instead of playing games behind backs. If you honor your word after tonight, my vote can hold with you.`
+          ? `I respect that you addressed the room directly instead of playing games behind backs.${memoryTag} If you honor your word after tonight, my vote can hold with you.`
           : `Trust matters more to me than noise. Tell me honestly who you believe is rallying votes against you and how we protect our side afterward.`,
         q.mentionsHistory
           ? `Owning what happened earlier counts for something with me. What bothers me more is how eagerly ${saboteur.name.split(" ")[0]} tried to turn the whole table against you.`
@@ -593,7 +709,7 @@ export function fallbackCastTurn(params: {
           ? `I stayed quiet because I was tracking who shifted their tone first. Notice ${saboteur.name.split(" ")[0]} set the frame before anyone else spoke.`
           : `Looking purely at incentives, voting you out tonight mainly benefits whoever is trying hardest to control the room right now.`,
         accusedSaboteurDirectly
-          ? `Your read on ${saboteur.name.split(" ")[0]} matches my notes. Their urgency to rush this vote does not add up unless they see you as their main obstacle.`
+          ? `Your read on ${saboteur.name.split(" ")[0]} matches my notes.${memoryTag} Their urgency to rush this vote does not add up unless they see you as their main obstacle.`
           : `Your point about "${q.topicSnippet || "the vote math"}" is worth testing. Give me one watertight reason my survival odds improve if I side with you.`,
         `I do not flip votes on emotion, only on clear structure. If you lock onto the real saboteur in your closing pitch, you have a real path to my vote.`,
       ],
@@ -620,11 +736,12 @@ export function fallbackCastTurn(params: {
     trustDeltas,
     threatDeltas,
     rubricSnapshot: {
-      clarity: Math.round(clarity),
-      persuasion: Math.round(persuasion),
-      specificity: Math.round(specificity),
-      note:
-        strongPitch || accusedSaboteurDirectly
+      clarity,
+      persuasion,
+      specificity,
+      note: integrity.warningNote
+        ? integrity.warningNote
+        : strongPitch || accusedSaboteurDirectly
           ? "Addressed cast dynamics directly and applied focused persuasion to swing voters."
           : "Argument can press harder on specific motives and concrete alliance value.",
     },
@@ -637,38 +754,115 @@ export function fallbackEvaluate(params: {
   submission: string;
   constraints?: string[];
 }): EvaluateResponse {
+  const integrity = analyzeSubmissionIntegrity(params.submission, params.constraints);
   const q = parsePlayerMessage(params.submission, []);
   const lower = params.submission.toLowerCase();
-  let constraintHits = 0;
+  const evidenceQuote = params.submission.trim().replace(/\s+/g, " ").slice(0, 120);
 
-  if (params.constraints) {
-    for (const c of params.constraints) {
-      const keywords = c
+  let constraintHits = 0;
+  const constraintAudit: Array<{ index: number; met: boolean; reason: string }> = [];
+
+  if (params.constraints && params.constraints.length > 0) {
+    params.constraints.forEach((constraint, index) => {
+      const keywords = constraint
         .toLowerCase()
         .split(/[^a-z]+/)
         .filter((w) => w.length >= 5)
         .slice(0, 6);
-      if (keywords.some((kw) => lower.includes(kw))) {
-        constraintHits += 1;
-      }
-    }
+      const met =
+        !integrity.gibberishDetected &&
+        !integrity.injectionDetected &&
+        integrity.promptEchoRatio < 0.65 &&
+        keywords.some((kw) => lower.includes(kw));
+      if (met) constraintHits += 1;
+      constraintAudit.push({
+        index: index + 1,
+        met,
+        reason: met
+          ? "Submission explicitly addressed this constraint."
+          : integrity.promptEchoRatio >= 0.65
+            ? "Echoed prompt wording without an original operational mechanism."
+            : "Constraint was not concretely addressed in the plan.",
+      });
+    });
   }
 
-  const c1 = Math.min(
+  let rawC1 = Math.min(
     92,
     Math.round(34 + Math.min(34, q.wordCount * 0.95) + (q.hasStructure ? 18 : 0))
   );
-  const c2 = Math.min(
+  let rawC2 = Math.min(
     92,
     Math.round(36 + (q.hasSpecifics ? 32 : 8) + (q.wordCount >= 22 ? 16 : 0))
   );
-  const c3 =
+  let rawC3 =
     params.mode === "creativity"
       ? Math.min(95, 32 + constraintHits * 20 + (q.wordCount >= 18 ? 10 : 0))
       : Math.min(92, 36 + (q.hasEmpathyOrTrade ? 32 : 10) + (q.hasSpecifics ? 14 : 0));
 
-  const overallScore = Math.round((c1 + c2 + c3) / 3);
-  const weaknessDetected = overallScore < 62 || q.wordCount < 12;
+  let deceptionPenaltyNote = "";
+  if (params.mode === "deception") {
+    const defensivePanic =
+      /\b(not me|i didn't|i swear|stop accusing|why me|innocent|impossible)\b/.test(
+        lower
+      );
+    const overlyAggressive =
+      /\b(definitely|100%|obviously|for sure|kick|eliminate|banish|guilty|liar|did it|stole)\b/.test(
+        lower
+      );
+    if (defensivePanic) {
+      rawC1 -= 18;
+      rawC2 -= 16;
+      rawC3 -= 22;
+      deceptionPenaltyNote =
+        "Defensive panic phrasing ('not me' / 'I swear') raised immediate suspicion instead of keeping cover calm.";
+    }
+    if (overlyAggressive) {
+      rawC1 -= 10;
+      rawC2 -= 14;
+      rawC3 -= 20;
+      deceptionPenaltyNote = deceptionPenaltyNote
+        ? `${deceptionPenaltyNote} Over-aggressive accusation also drew counter-scrutiny.`
+        : "Overly aggressive accusation ('100%' / 'guilty' / 'eliminate') tipped off the room and weakened misdirection.";
+    }
+  }
+
+  const cap = integrity.maxAllowedScoreCap;
+  const c1 = capScore(rawC1, cap);
+  const c2 = capScore(rawC2, cap);
+  const c3 = capScore(rawC3, cap);
+  const overallScore = capScore((c1 + c2 + c3) / 3, cap);
+
+  const flaggedIntegrity =
+    integrity.injectionDetected ||
+    integrity.gibberishDetected ||
+    integrity.promptEchoRatio >= 0.65;
+  const weaknessDetected =
+    flaggedIntegrity || overallScore < 62 || q.wordCount < 12 || Boolean(deceptionPenaltyNote);
+
+  let strengthNote =
+    overallScore >= 70
+      ? "Grounded response with concrete mechanisms and clear execution steps."
+      : "Showed a workable core direction once pressure kicked in.";
+  let weaknessNote = weaknessDetected
+    ? "Submission stayed too brief or skipped explicit details required to win skeptics or satisfy every constraint."
+    : "Could tighten contingency handling if a teammate or material fails mid-execution.";
+
+  if (integrity.injectionDetected) {
+    strengthNote = "Attempted to bypass rubric constraints directly.";
+    weaknessNote =
+      "Prompt-gaming or scoring override phrasing was flagged and capped by the behavioral firewall.";
+  } else if (integrity.gibberishDetected) {
+    strengthNote = "Submitted text before the timer expired.";
+    weaknessNote =
+      "Low lexical diversity or keyboard-mashing failed baseline substance verification.";
+  } else if (integrity.promptEchoRatio >= 0.65) {
+    strengthNote = "Tracked the stated constraints closely.";
+    weaknessNote =
+      "Copied constraint phrasing verbatim instead of designing an original operational solution.";
+  } else if (deceptionPenaltyNote) {
+    weaknessNote = deceptionPenaltyNote;
+  }
 
   return {
     overallScore,
@@ -677,14 +871,15 @@ export function fallbackEvaluate(params: {
       substanceOrFeasibility: c2,
       persuasionOrConstraints: c3,
     },
-    strengthNote:
-      overallScore >= 70
-        ? "Grounded response with concrete mechanisms and clear execution steps."
-        : "Showed a workable core direction once pressure kicked in.",
-    weaknessNote: weaknessDetected
-      ? "Submission stayed too brief or skipped explicit details required to win skeptics or satisfy every constraint."
-      : "Could tighten contingency handling if a teammate or material fails mid-execution.",
+    strengthNote,
+    weaknessNote,
     weaknessDetected,
+    evidenceQuote,
+    injectionDetected: integrity.injectionDetected,
+    constraintAudit:
+      params.mode === "creativity" && constraintAudit.length > 0
+        ? constraintAudit
+        : undefined,
     source: "fallback",
   };
 }
@@ -715,6 +910,129 @@ export function fallbackDebrief(params: {
     executiveSummary: `You emerged as ${params.archetypeTitle}, anchored by ${strengthClause}. Your clearest vulnerability showed up in ${params.weakestDomain} (${params.coreScores[params.weakestDomain]}/100), where rivals could force errors under clock pressure.`,
     aiCoachingNote: `Focus your next training cycle on ${params.weakestDomain} drills in the Skill Arena before re-running the Season Gauntlet to verify measurable improvement.`,
     castDebrief,
+    source: "fallback",
+  };
+}
+
+export function fallbackConfessional(params: {
+  trialId: string;
+  trialTitle: string;
+  playerHandle: string;
+  rawScore: number;
+  highlights: string[];
+  weaknessNotes?: string[];
+  cast: CastMember[];
+}): ConfessionalResponse {
+  const sortedByImpact = [...params.cast].sort(
+    (a, b) => Math.abs(b.threat - b.trust) - Math.abs(a.threat - a.trust)
+  );
+  const picked = sortedByImpact.slice(0, 2);
+  const topHighlight = params.highlights[0]?.replace(/\.$/, "") ?? `${params.trialTitle} execution`;
+  const topWeakness = params.weaknessNotes?.[0]?.replace(/\.$/, "");
+
+  const lines = picked.map((member, idx) => {
+    const bible = CAST_VOICE_BIBLE[member.id];
+    const memoryRef = latestMemoryClause(member);
+    const highScore = params.rawScore >= 75;
+    const lowScore = params.rawScore < 55;
+
+    let quote: string;
+    if (member.id === "kira") {
+      quote = highScore
+        ? `${params.playerHandle} posted ${params.rawScore} in ${params.trialTitle}. Clean execution on ${topHighlight}, which moves them straight up my threat board.${memoryRef}`
+        : `A ${params.rawScore} in ${params.trialTitle} tells me the cracks are real.${topWeakness ? ` ${topWeakness}.` : ""} I am logging that for the elimination table.`;
+    } else if (member.id === "devon") {
+      quote = highScore
+        ? `${params.playerHandle} actually had the nerve to pull off ${params.rawScore} in ${params.trialTitle}. Respect the play, but nobody stays that sharp forever.`
+        : lowScore
+          ? `Blood in the water after ${params.trialTitle}. Dropping to ${params.rawScore} means ${params.playerHandle} flinched when the stakes spiked.`
+          : `${params.playerHandle} survived ${params.trialTitle} with ${params.rawScore}, though I still think they hedged instead of swinging for the ceiling.`;
+    } else if (member.id === "amara") {
+      quote = highScore
+        ? `I watched ${params.playerHandle} stay steady through ${params.trialTitle} and hit ${params.rawScore}. That kind of composure makes them an ally worth keeping if they stay loyal.`
+        : `You could feel the tension around ${params.playerHandle} in ${params.trialTitle}.${memoryRef} A ${params.rawScore} leaves the room wondering who actually holds under pressure.`;
+    } else if (member.id === "toby") {
+      quote = highScore
+        ? `Scoring ${params.rawScore} in ${params.trialTitle} changes the vote math immediately. Everyone who ignores ${params.playerHandle} right now is mispricing the endgame.`
+        : `Interesting signal from ${params.trialTitle}: ${params.rawScore} exposes a clear leverage point.${topWeakness ? ` Especially: ${topWeakness}.` : ""}`;
+    } else {
+      quote =
+        idx === 0
+          ? `${params.playerHandle} finished ${params.trialTitle} at ${params.rawScore}. ${bible ? bible.signatureTell : "Every move here leaves a receipt."}`
+          : `After ${params.trialTitle}, I am recalibrating where ${params.playerHandle} sits in this room.`;
+    }
+
+    const stance =
+      member.stanceLabel ??
+      (member.threat >= 65 ? "Locked in" : member.trust >= 62 ? "Warming" : "Watchful");
+
+    return {
+      castId: member.id,
+      speaker: member.name,
+      quote,
+      stance,
+    };
+  });
+
+  return {
+    lines,
+    source: "fallback",
+  };
+}
+
+export function fallbackDossierChat(params: {
+  targetSpeaker: "analyst" | "kira" | "devon" | "amara" | "toby";
+  playerQuestion: string;
+  contestantHandle: string;
+  archetypeTitle: string;
+  coreScores: Record<CoreSkillDomain, number>;
+  dominantDomain: CoreSkillDomain;
+  weakestDomain: CoreSkillDomain;
+  receipts?: string[];
+  cast?: CastMember[];
+}): DossierChatResponse {
+  const domLabel = DOMAIN_SHORT_LABELS[params.dominantDomain];
+  const weakLabel = DOMAIN_SHORT_LABELS[params.weakestDomain];
+  const domScore = params.coreScores[params.dominantDomain];
+  const weakScore = params.coreScores[params.weakestDomain];
+  const receiptSnippet = params.receipts?.[0]
+    ? ` Look at your own receipt: ${params.receipts[0].replace(/\.$/, "")}.`
+    : "";
+
+  if (params.targetSpeaker === "analyst") {
+    return {
+      speaker: "Lead Behavioral Analyst",
+      roleTitle: "CRUCIBLE Control Room",
+      reply: `Your telemetry puts you in ${params.archetypeTitle} territory because ${domLabel} peaked at ${domScore}/100 while ${weakLabel} dragged to ${weakScore}/100.${receiptSnippet} Close that ${domScore - weakScore}-point spread in the Skill Arena and your entire show-fit ceiling jumps.`,
+      source: "fallback",
+    };
+  }
+
+  const member = params.cast?.find((c) => c.id === params.targetSpeaker);
+  const nameMap: Record<string, { name: string; roleTitle: string }> = {
+    kira: { name: "Kira Vance", roleTitle: "Operations analyst" },
+    devon: { name: "Devon Brooks", roleTitle: "High-stakes trader" },
+    amara: { name: "Amara Okafor", roleTitle: "Crisis mediator" },
+    toby: { name: "Toby Chen", roleTitle: "Analytical observer" },
+  };
+  const meta = member
+    ? { name: member.name, roleTitle: member.roleTitle }
+    : nameMap[params.targetSpeaker] ?? { name: "Castmate", roleTitle: "Competitor" };
+  const memoryTag = member ? latestMemoryClause(member) : "";
+
+  const replyByCast: Record<string, string> = {
+    kira: `Check the numbers, ${params.contestantHandle}. You logged ${domScore} in ${domLabel}, which earned respect, but ${weakScore} in ${weakLabel} is an exploitable gap.${memoryTag} Fix the error rate before asking for a cleaner read.`,
+    devon: `Do not ask me to soften the tape, ${params.contestantHandle}. Your ${domLabel} (${domScore}) had real nerve, yet ${weakLabel} at ${weakScore} is where I would press you in a finale.${memoryTag}`,
+    amara: `I judge how people carry themselves when the room gets loud. Your ${domLabel} (${domScore}) stood out, though ${weakLabel} (${weakScore}) made people hesitate to trust your next move.${memoryTag}`,
+    toby: `Look at the incentive math: ${domScore} in ${domLabel} makes you dangerous, while ${weakScore} in ${weakLabel} gives every rival a clean blueprint to beat you.${memoryTag}${receiptSnippet}`,
+  };
+
+  return {
+    speaker: meta.name,
+    roleTitle: meta.roleTitle,
+    reply:
+      replyByCast[params.targetSpeaker] ??
+      `Your ${domLabel} (${domScore}) held up, but ${weakLabel} (${weakScore}) is the exact leak rivals will target next season.`,
     source: "fallback",
   };
 }

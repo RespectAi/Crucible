@@ -86,21 +86,40 @@ function CardVisual({
   );
 }
 
-export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps) {
+const CARD_PACE_LIMIT_SEC = 9;
+
+export function HiddenRuleTrial({ seed, mode, stepLabel, onComplete }: TrialComponentProps) {
   const deck = useMemo(() => generateHiddenRuleDeck(seed), [seed]);
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [roundIdx, setRoundIdx] = useState(0);
-  const [feedback, setFeedback] = useState<{ slot: number; ok: boolean } | null>(null);
+  const [cardRemainingSec, setCardRemainingSec] = useState(CARD_PACE_LIMIT_SEC);
+  const [feedback, setFeedback] = useState<{ slot: number | null; ok: boolean; timedOut?: boolean } | null>(null);
   const [streak, setStreak] = useState(0);
 
   const startedAtRef = useRef<number>(0);
   const roundShownAtRef = useRef<number>(0);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const lockedRef = useRef(false);
+  const finishedRef = useRef(false);
+  const advanceTimerRef = useRef<number | null>(null);
 
   const currentRound = deck.rounds[roundIdx];
 
+  useEffect(() => {
+    return () => {
+      if (advanceTimerRef.current !== null) {
+        window.clearTimeout(advanceTimerRef.current);
+      }
+    };
+  }, []);
+
   const finishTrial = useCallback(() => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
     setPhase("done");
     const summary = analyzeHiddenRuleTelemetry(telemetryRef.current);
     const tilt = analyzePostErrorTilt(telemetryRef.current, ["rule_sort"]);
@@ -111,17 +130,17 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
         : [];
     const weaknesses = [...baseWeaknesses, ...tiltWeaknesses];
 
-    const lagPenalty = Math.max(0, summary.avgAdaptationLag - 1.8) * 9;
+    const lagPenalty = Math.max(0, summary.avgAdaptationLag - 1.8) * 6;
     const persevPenalty = summary.perseverativeErrors * 3.5;
 
     const rawScore = Math.max(
       14,
       Math.min(
-        98,
+        96,
         Math.round(
-          summary.overallAccuracy * 0.52 +
-            summary.postErrorRecoveryRate * 0.35 +
-            22 -
+          summary.overallAccuracy * 0.75 +
+            summary.postErrorRecoveryRate * 0.25 +
+            11 -
             lagPenalty -
             persevPenalty
         )
@@ -129,8 +148,8 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
     );
 
     const logicContribution = Math.max(
-      20,
-      Math.min(95, Math.round(summary.overallAccuracy * 0.8 + 15 - summary.perseverativeErrors * 2))
+      18,
+      Math.min(95, Math.round(summary.overallAccuracy * 0.8 + 14 - summary.perseverativeErrors * 2.5))
     );
 
     const result: TrialResult = {
@@ -176,16 +195,36 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
     onComplete(result);
   }, [mode, onComplete, seed]);
 
+  const advanceRound = useCallback(() => {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+    }
+    advanceTimerRef.current = window.setTimeout(() => {
+      advanceTimerRef.current = null;
+      setFeedback(null);
+      lockedRef.current = false;
+      if (roundIdx + 1 >= deck.rounds.length) {
+        finishTrial();
+      } else {
+        setRoundIdx((i) => i + 1);
+        roundShownAtRef.current = Date.now();
+        setCardRemainingSec(CARD_PACE_LIMIT_SEC);
+      }
+    }, 360);
+  }, [deck.rounds.length, finishTrial, roundIdx]);
+
   const handleSelectAnchor = useCallback(
     (slotIndex: number) => {
-      if (phase !== "active" || lockedRef.current || !currentRound) return;
+      if (phase !== "active" || lockedRef.current || finishedRef.current || !currentRound) return;
       lockedRef.current = true;
 
       const now = Date.now();
       const reactionMs = Math.max(100, now - roundShownAtRef.current);
       const isCorrect = slotIndex === currentRound.correctSlot;
+      // Heaton WCST rule: never mark the first shift-onset card as perseverative
       const isPerseverative =
         !isCorrect &&
+        !currentRound.justShifted &&
         currentRound.previousRuleSlot !== null &&
         slotIndex === currentRound.previousRuleSlot;
 
@@ -193,6 +232,8 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
         type: "rule_sort",
         ts: now,
         reactionMs,
+        remainingMs: Math.max(0, CARD_PACE_LIMIT_SEC * 1000 - reactionMs),
+        inRedZone: reactionMs >= (CARD_PACE_LIMIT_SEC - 3) * 1000,
         correct: isCorrect,
         meta: {
           roundIndex: currentRound.roundIndex,
@@ -205,24 +246,56 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
       studioAudio.play(isCorrect ? "confirm" : "error");
       setFeedback({ slot: slotIndex, ok: isCorrect });
       setStreak((prev) => (isCorrect ? prev + 1 : 0));
-
-      window.setTimeout(() => {
-        setFeedback(null);
-        lockedRef.current = false;
-        if (roundIdx + 1 >= deck.rounds.length) {
-          finishTrial();
-        } else {
-          setRoundIdx((i) => i + 1);
-          roundShownAtRef.current = Date.now();
-        }
-      }, 360);
+      advanceRound();
     },
-    [currentRound, deck.rounds.length, finishTrial, phase, roundIdx]
+    [advanceRound, currentRound, phase]
   );
+
+  const handleCardTimeout = useCallback(() => {
+    if (phase !== "active" || lockedRef.current || finishedRef.current || !currentRound) return;
+    lockedRef.current = true;
+
+    const now = Date.now();
+    telemetryRef.current.push({
+      type: "rule_sort",
+      ts: now,
+      reactionMs: CARD_PACE_LIMIT_SEC * 1000,
+      remainingMs: 0,
+      inRedZone: true,
+      correct: false,
+      meta: {
+        roundIndex: currentRound.roundIndex,
+        activeRule: currentRound.activeRule,
+        justShifted: currentRound.justShifted,
+        perseverative: false,
+        reason: "timeout",
+      },
+    });
+
+    studioAudio.play("error");
+    setFeedback({ slot: null, ok: false, timedOut: true });
+    setStreak(0);
+    advanceRound();
+  }, [advanceRound, currentRound, phase]);
+
+  useEffect(() => {
+    if (phase !== "active") return;
+    const timer = window.setInterval(() => {
+      if (lockedRef.current || finishedRef.current) return;
+      const elapsedSec = (Date.now() - roundShownAtRef.current) / 1000;
+      const left = Math.max(0, CARD_PACE_LIMIT_SEC - elapsedSec);
+      setCardRemainingSec(left);
+      if (left <= 0) {
+        handleCardTimeout();
+      }
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [handleCardTimeout, phase, roundIdx]);
 
   useEffect(() => {
     if (phase !== "active") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key >= "1" && e.key <= "4") {
         handleSelectAnchor(Number(e.key) - 1);
       }
@@ -232,10 +305,19 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
   }, [handleSelectAnchor, phase]);
 
   function startTrial() {
-    startedAtRef.current = Date.now();
-    roundShownAtRef.current = Date.now();
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
+    const now = Date.now();
+    startedAtRef.current = now;
+    roundShownAtRef.current = now;
     telemetryRef.current = [];
+    lockedRef.current = false;
+    finishedRef.current = false;
     setRoundIdx(0);
+    setCardRemainingSec(CARD_PACE_LIMIT_SEC);
+    setFeedback(null);
     setStreak(0);
     setPhase("active");
     studioAudio.play("shift");
@@ -245,11 +327,13 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
     <TrialShell
       title="The Hidden Rule"
       subtitle="Match each vault card to the right anchor station. The hidden rule shifts silently mid-run."
-      stepLabel={mode === "gauntlet" ? "Trial 2 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 2 of 6" : "Arena drill")}
+      timeRemainingSec={phase === "active" ? cardRemainingSec : CARD_PACE_LIMIT_SEC}
+      inRedZone={phase === "active" && cardRemainingSec <= 3}
       progressLabel={
         phase === "active"
           ? `Card ${roundIdx + 1} of ${deck.rounds.length} · Streak ${streak}`
-          : `${deck.rounds.length} cards`
+          : `${deck.rounds.length} cards · 9s pace`
       }
     >
       {phase === "briefing" ? (
@@ -308,7 +392,9 @@ export function HiddenRuleTrial({ seed, mode, onComplete }: TrialComponentProps)
                   feedback
                     ? feedback.ok
                       ? "Rule matched"
-                      : "Mismatch detected"
+                      : feedback.timedOut
+                        ? "Time expired"
+                        : "Mismatch detected"
                     : "Match by Color, Shape, Count, or Border"
                 }
                 highlight={feedback ? (feedback.ok ? "correct" : "wrong") : null}

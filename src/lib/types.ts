@@ -109,7 +109,11 @@ export type WeaknessFlagId =
   | "weak_misdirection"
   | "post_error_tilt"
   | "decision_hesitation"
-  | "defensive_overexplaining";
+  | "defensive_overexplaining"
+  | "framing_bias"
+  | "inhibitory_false_alarm"
+  | "afk_disengagement"
+  | "prompt_gaming";
 
 export interface WeaknessSignal {
   id: WeaknessFlagId;
@@ -127,6 +131,13 @@ export interface CastMemoryEvent {
   affectedCastIds?: string[];
 }
 
+export interface CastStructuredReceipt {
+  trialId: TrialId;
+  tag: string;
+  summary: string;
+  playerQuote?: string;
+}
+
 export interface CastMember {
   id: string;
   name: string;
@@ -139,6 +150,9 @@ export interface CastMember {
   hiddenAgenda: string;
   targetingPlayer: boolean;
   memoryNotes: string[];
+  voiceCadence?: string;
+  stanceLabel?: string;
+  structuredReceipts?: CastStructuredReceipt[];
 }
 
 export interface TrialResult {
@@ -176,6 +190,8 @@ export interface CalibrationHonorScore {
   biasProfile: "calibrated" | "sandbagger" | "overconfident" | "mixed";
   honorTitle: string;
   verdictNote: string;
+  spearmanRho?: number; // -1 to 1 rank correlation between predicted and actual domains
+  selfInsightLabel?: string;
 }
 
 export interface BehavioralReceipt {
@@ -252,6 +268,52 @@ export type ProfileShape =
   | "specialist"
   | "developing";
 
+export type StressSignatureId =
+  | "choke_speedup"
+  | "freeze_lock"
+  | "tilt_cascade"
+  | "clutch_sharpen"
+  | "steady_baseline";
+
+export interface StressSignature {
+  id: StressSignatureId;
+  title: string;
+  headline: string;
+  evidence: string;
+  countermeasure: string;
+}
+
+export interface CounterfactualBlunder {
+  trialId: TrialId;
+  trialTitle: string;
+  domain: SkillDomain;
+  momentLabel: string;
+  whatHappened: string;
+  estimatedPointCost: number;
+}
+
+export interface CognitiveStylePoint {
+  speedIndex: number; // 0 (deliberate/slow) -> 100 (rapid)
+  precisionIndex: number; // 0 -> 100
+  integrityIndex: number; // 0 (opportunistic) -> 100 (prosocial)
+  quadrantLabel: string;
+  covertFluencyNote?: string;
+  breakingPointTier?: number | null;
+}
+
+export interface ForensicReport {
+  stressSignature: StressSignature;
+  blunders: CounterfactualBlunder[];
+  cognitiveStyle: CognitiveStylePoint;
+}
+
+export interface ChallengerMeta {
+  handle: string;
+  seed: string;
+  coreScores?: Partial<Record<CoreSkillDomain, number>>;
+  averageScore?: number;
+}
+
 export interface StrengthDossier {
   runId: string;
   createdAt: number;
@@ -285,6 +347,8 @@ export interface StrengthDossier {
   executiveSummary: string;
   aiCoachingNote?: string;
   trialResults: TrialResult[];
+  forensics?: ForensicReport;
+  challengerMeta?: ChallengerMeta;
 }
 
 export interface ContestantProfile {
@@ -324,6 +388,18 @@ export interface DomainLongitudinalStat {
   stdDev: number;
   sampleCount: number;
   stabilityLabel: "Single run" | "Rock-solid" | "Consistent" | "Variable";
+  sem?: number;
+  ciLow?: number;
+  ciHigh?: number;
+}
+
+export interface ClearedWeakness {
+  id: WeaknessFlagId;
+  title: string;
+  domain: SkillDomain;
+  trialId: TrialId;
+  priorOccurrences: number;
+  cleanStreak: number;
 }
 
 export interface RealLifePrediction {
@@ -352,10 +428,12 @@ export interface LongitudinalProfile {
   confidenceTitle: string;
   confidenceNote: string;
   consistencyIndex: number;
+  consistencyPending?: boolean;
   meanCoreScores: Record<CoreSkillDomain, number>;
   coreStats: DomainLongitudinalStat[];
   arenaStats: DomainLongitudinalStat[];
   recurringWeaknesses: RecurringWeakness[];
+  clearedWeaknesses?: ClearedWeakness[];
   realLifePredictions: RealLifePrediction[];
   growthSummary: {
     hasComparison: boolean;

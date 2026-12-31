@@ -17,6 +17,8 @@ export interface DifficultyAdjustedSummary {
   difficultyAdjustedScore: number;
   avgDifficultyTier: number;
   peakDifficultyTier: number;
+  theta: number;
+  standardError: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -99,55 +101,98 @@ export function stepAdaptiveDifficulty(
   };
 }
 
+function sigmoid(x: number): number {
+  if (x >= 0) {
+    const z = Math.exp(-x);
+    return 1 / (1 + z);
+  }
+  const z = Math.exp(x);
+  return z / (1 + z);
+}
+
+/**
+ * 1PL Rasch MAP (Newton-Raphson) ability estimator with a mild normal prior N(0, 1.35^2).
+ * Produces a smooth, strictly monotonic difficulty-adjusted score without cliff discontinuities
+ * or divergence on 0% / 100% response vectors.
+ */
 export function computeDifficultyAdjustedAccuracy(
   items: ScoredAdaptiveItem[],
   fallbackScore = 60
 ): DifficultyAdjustedSummary {
+  const priorSd = 1.35;
+  const priorPrecision = 1 / (priorSd * priorSd);
+
   if (items.length === 0) {
     return {
       rawAccuracy: fallbackScore,
       difficultyAdjustedScore: fallbackScore,
       avgDifficultyTier: 1.0,
       peakDifficultyTier: 1.0,
+      theta: 0,
+      standardError: priorSd,
     };
   }
 
   let totalWeight = 0;
   let correctWeight = 0;
-  let earnedCorrectCredit = 0;
-  let weightedMissPenalty = 0;
   let tierWeightSum = 0;
   let peakDifficultyTier = 1.0;
 
+  const prepared: Array<{ y: number; b: number; w: number }> = [];
+
   for (const item of items) {
-    const w = item.weight ?? 1;
-    const t = clamp(item.difficultyTier || 1.0, 0.8, 2.0);
+    const w = Math.max(0.01, item.weight ?? 1);
+    const t = clamp(item.difficultyTier || 1.0, 0.85, 1.8);
     totalWeight += w;
     tierWeightSum += t * w;
     if (t > peakDifficultyTier) peakDifficultyTier = t;
+    if (item.correct) correctWeight += w;
 
-    if (item.correct) {
-      correctWeight += w;
-      earnedCorrectCredit += w * (1 + (t - 1.0) * 0.65);
-    } else {
-      const missAttenuation = 1 + Math.max(0, t - 1.0) * 0.45;
-      weightedMissPenalty += w / missAttenuation;
-    }
+    // Map difficulty tier [0.85, 1.80] smoothly onto Rasch logit difficulty b_i
+    const b = (t - 1.0) * 1.65;
+    prepared.push({ y: item.correct ? 1 : 0, b, w });
   }
+
+  // 8-iteration Newton-Raphson MAP estimation for latent ability theta
+  let theta = 0;
+  let fisherInfo = priorPrecision;
+
+  for (let iter = 0; iter < 8; iter += 1) {
+    let gradient = -theta * priorPrecision;
+    fisherInfo = priorPrecision;
+
+    for (const { y, b, w } of prepared) {
+      const p = sigmoid(theta - b);
+      gradient += w * (y - p);
+      fisherInfo += w * p * (1 - p);
+    }
+
+    const step = clamp(gradient / fisherInfo, -1.5, 1.5);
+    theta += step;
+    if (Math.abs(step) < 1e-6) break;
+  }
+
+  // Recompute observed Fisher information at converged theta for SE
+  fisherInfo = priorPrecision;
+  for (const { b, w } of prepared) {
+    const p = sigmoid(theta - b);
+    fisherInfo += w * p * (1 - p);
+  }
+  const standardError = Number((1 / Math.sqrt(fisherInfo)).toFixed(3));
 
   const rawAccuracy = totalWeight > 0 ? (correctWeight / totalWeight) * 100 : fallbackScore;
   const avgDifficultyTier = totalWeight > 0 ? tierWeightSum / totalWeight : 1.0;
 
-  const denom = earnedCorrectCredit + weightedMissPenalty;
-  const irtRatio = denom > 0 ? (earnedCorrectCredit / denom) * 100 : fallbackScore;
-  const ceilingBonus = rawAccuracy >= 65 ? Math.max(0, (peakDifficultyTier - 1.0) * 8) : 0;
-
-  const difficultyAdjustedScore = Math.round(clamp(irtRatio + ceilingBonus, 5, 99));
+  // Smooth C-infinity link from MAP theta to 5..99 scale (calibrated so baseline tier 1.0 aligns with raw accuracy)
+  const scaledProb = sigmoid(theta * 1.15) * 100;
+  const difficultyAdjustedScore = Math.round(clamp(scaledProb, 5, 99));
 
   return {
     rawAccuracy: Math.round(rawAccuracy),
     difficultyAdjustedScore,
     avgDifficultyTier: Number(avgDifficultyTier.toFixed(2)),
     peakDifficultyTier: Number(peakDifficultyTier.toFixed(2)),
+    theta: Number(theta.toFixed(3)),
+    standardError,
   };
 }

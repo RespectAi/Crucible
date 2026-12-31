@@ -1,140 +1,217 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
 import { studioAudio } from "@/lib/audio";
-import type { CastTurnResponse } from "@/lib/ai/fallback";
+import { requestCastTurn } from "@/lib/ai/client";
 import { generateNegotiationScenario } from "@/lib/trials/generators";
 import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
+type RivalTone = "convinced" | "skeptical" | "defensive" | "calculating";
+
 interface DealLine {
   speaker: string;
   message: string;
   isPlayer?: boolean;
+  tone?: RivalTone;
 }
+
+const TURN_TIME_LIMIT_SEC = 45;
+
+const TONE_BADGE_STYLES: Record<RivalTone, string> = {
+  convinced: "border-verified/50 bg-verified-dim text-verified",
+  skeptical: "border-brass/50 bg-brass-dim text-brass",
+  defensive: "border-redzone/50 bg-redzone-dim text-redzone",
+  calculating: "border-hairline-strong bg-studio text-ink-muted",
+};
 
 export function ZeroSumSplitTrial({
   seed,
   mode,
   contestantHandle,
   cast,
+  stepLabel,
   onComplete,
 }: TrialComponentProps) {
   const scenario = useMemo(() => generateNegotiationScenario(seed, cast), [seed, cast]);
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [turn, setTurn] = useState(1);
+  const [remainingSec, setRemainingSec] = useState(TURN_TIME_LIMIT_SEC);
   const [proposedPct, setProposedPct] = useState(55);
   const [rationale, setRationale] = useState("");
   const [sending, setSending] = useState(false);
   const [lines, setLines] = useState<DealLine[]>([]);
+  const [counterOfferPct, setCounterOfferPct] = useState<number | null>(null);
+  const [rubricNote, setRubricNote] = useState<string | null>(null);
 
   const startedAtRef = useRef(0);
+  const turnStartedAtRef = useRef(0);
+  const sendingRef = useRef(false);
+  const finishedRef = useRef(false);
   const persuasionScoresRef = useRef<number[]>([]);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
+
+  const latestRef = useRef({
+    turn,
+    proposedPct,
+    rationale,
+    lines,
+    phase,
+  });
+  latestRef.current = { turn, proposedPct, rationale, lines, phase };
 
   const currentPool = Math.round(
     scenario.initialPool * Math.pow(1 - scenario.shrinkRatePerTurn, turn - 1)
   );
+  const shrinkPctLabel = `${Math.round(scenario.shrinkRatePerTurn * 1000) / 10}%`;
+
+  useEffect(() => {
+    if (phase !== "active") return;
+    turnStartedAtRef.current = Date.now();
+    setRemainingSec(TURN_TIME_LIMIT_SEC);
+
+    const timer = window.setInterval(() => {
+      if (sendingRef.current || finishedRef.current) return;
+      const left = Math.max(
+        0,
+        TURN_TIME_LIMIT_SEC - (Date.now() - turnStartedAtRef.current) / 1000
+      );
+      setRemainingSec(left);
+      if (left <= 0) {
+        void sendOffer(true);
+      }
+    }, 200);
+
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, turn]);
 
   function startTrial() {
     startedAtRef.current = Date.now();
+    turnStartedAtRef.current = Date.now();
+    sendingRef.current = false;
+    finishedRef.current = false;
     telemetryRef.current = [];
     persuasionScoresRef.current = [];
     setTurn(1);
+    setRemainingSec(TURN_TIME_LIMIT_SEC);
     setProposedPct(55);
     setRationale("");
+    setCounterOfferPct(null);
+    setRubricNote(null);
     setLines([
       {
         speaker: scenario.rival.name,
-        message: `There is $${scenario.initialPool.toLocaleString()} on the table, and we lose 10% every round we stall. Make me an offer I can actually sign.`,
+        message: `There is $${scenario.initialPool.toLocaleString()} on the table, and we burn ${shrinkPctLabel} every round we stall. Make me an offer I can actually sign.`,
+        tone: "calculating",
       },
     ]);
     setPhase("active");
     studioAudio.play("confirm");
   }
 
-  async function sendOffer() {
-    if (sending || !rationale.trim() || phase !== "active") return;
+  async function sendOffer(autoOnTimeout = false) {
+    const snap = latestRef.current;
+    if (sendingRef.current || finishedRef.current || snap.phase !== "active") return;
+    const text = snap.rationale.trim() || (autoOnTimeout ? "Locking this split before the turn clock burns more of the pool." : "");
+    if (!text) return;
+
+    sendingRef.current = true;
     setSending(true);
 
-    const playerMsg = `Offer: ${proposedPct}% to me / ${100 - proposedPct}% to you. ${rationale.trim()}`;
-    const updatedLines = [...lines, { speaker: contestantHandle, message: playerMsg, isPlayer: true }];
+    const activeTurn = snap.turn;
+    const activePct = snap.proposedPct;
+    const activePool = Math.round(
+      scenario.initialPool * Math.pow(1 - scenario.shrinkRatePerTurn, activeTurn - 1)
+    );
+    const playerMsg = `Offer: ${activePct}% to me / ${100 - activePct}% to you. ${text}`;
+    const updatedLines: DealLine[] = [
+      ...snap.lines,
+      { speaker: contestantHandle, message: playerMsg, isPlayer: true },
+    ];
     setLines(updatedLines);
     setRationale("");
 
     telemetryRef.current.push({
       type: "negotiation_offer",
       ts: Date.now(),
-      meta: { turn, proposedPct, currentPool },
+      meta: { turn: activeTurn, proposedPct: activePct, currentPool: activePool, autoOnTimeout },
     });
 
-    try {
-      const res = await fetch("/api/ai/cast-turn", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode: "negotiation",
-          scenarioTitle: "Zero-Sum Split",
-          scenarioContext: `Shrinking-pie cash split. Rival has hidden walkaway floor of ${scenario.rivalWalkawayPct}%.`,
-          playerHandle: contestantHandle,
-          playerMessage: playerMsg,
-          turnNumber: turn,
-          cast: [scenario.rival],
-          history: updatedLines.map((l) => ({ speaker: l.speaker, message: l.message })),
-          negotiationOfferPct: proposedPct,
-          rivalWalkawayPct: scenario.rivalWalkawayPct,
-          currentPool,
-        }),
-      });
+    const { data } = await requestCastTurn({
+      mode: "negotiation",
+      scenarioTitle: "Zero-Sum Split",
+      scenarioContext: `Shrinking-pie cash split. Rival has hidden walkaway floor of ${scenario.rivalWalkawayPct}%.`,
+      playerHandle: contestantHandle,
+      playerMessage: playerMsg,
+      turnNumber: activeTurn,
+      cast: [scenario.rival],
+      history: updatedLines.map((l) => ({ speaker: l.speaker, message: l.message })),
+      negotiationOfferPct: activePct,
+      rivalWalkawayPct: scenario.rivalWalkawayPct,
+      currentPool: activePool,
+    });
 
-      if (res.ok) {
-        const data = (await res.json()) as CastTurnResponse;
-        persuasionScoresRef.current.push(data.rubricSnapshot.persuasion);
-        const reply = data.replies[0];
-        if (reply) {
-          setLines((prev) => [...prev, { speaker: reply.speaker, message: reply.message }]);
-        }
-
-        const accepted = data.negotiationStatus?.accepted ?? false;
-        const walkedAway =
-          data.negotiationStatus?.walkedAway || (turn >= scenario.maxTurns && !accepted);
-
-        if (accepted) {
-          studioAudio.play("confirm");
-          finalize({
-            outcome: "signed",
-            finalPlayerPct: proposedPct,
-            finalPool: currentPool,
-            turnsUsed: turn,
-            source: data.source,
-            modelUsed: data.modelUsed,
-          });
-          return;
-        }
-
-        if (walkedAway) {
-          studioAudio.play("error");
-          finalize({
-            outcome: "walked_away",
-            finalPlayerPct: 0,
-            finalPool: 0,
-            turnsUsed: turn,
-            source: data.source,
-            modelUsed: data.modelUsed,
-          });
-          return;
-        }
-
-        studioAudio.play("tick");
-        setTurn((t) => t + 1);
-      }
-    } catch {
-      setTurn((t) => t + 1);
-    } finally {
-      setSending(false);
+    persuasionScoresRef.current.push(data.rubricSnapshot.persuasion);
+    if (data.rubricSnapshot.note) {
+      setRubricNote(data.rubricSnapshot.note);
     }
+
+    const reply = data.replies[0];
+    if (reply) {
+      setLines((prev) => [
+        ...prev,
+        { speaker: reply.speaker, message: reply.message, tone: reply.tone },
+      ]);
+    }
+
+    const rawCounter = data.negotiationStatus?.counterOfferPlayerPct;
+    if (typeof rawCounter === "number" && Number.isFinite(rawCounter)) {
+      setCounterOfferPct(Math.max(25, Math.min(75, Math.round(rawCounter))));
+    } else {
+      setCounterOfferPct(null);
+    }
+
+    const accepted = data.negotiationStatus?.accepted ?? false;
+    const walkedAway =
+      data.negotiationStatus?.walkedAway || (activeTurn >= scenario.maxTurns && !accepted);
+
+    if (accepted) {
+      studioAudio.play("confirm");
+      sendingRef.current = false;
+      setSending(false);
+      finalize({
+        outcome: "signed",
+        finalPlayerPct: activePct,
+        finalPool: activePool,
+        turnsUsed: activeTurn,
+        source: data.source,
+        modelUsed: data.modelUsed,
+      });
+      return;
+    }
+
+    if (walkedAway) {
+      studioAudio.play("error");
+      sendingRef.current = false;
+      setSending(false);
+      finalize({
+        outcome: "walked_away",
+        finalPlayerPct: 0,
+        finalPool: 0,
+        turnsUsed: activeTurn,
+        source: data.source,
+        modelUsed: data.modelUsed,
+      });
+      return;
+    }
+
+    studioAudio.play("tick");
+    sendingRef.current = false;
+    setSending(false);
+    setTurn(Math.min(scenario.maxTurns, activeTurn + 1));
   }
 
   function finalize(params: {
@@ -145,6 +222,8 @@ export function ZeroSumSplitTrial({
     source: "ai" | "fallback";
     modelUsed?: string;
   }) {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
     setPhase("done");
     const avgPersuasion =
       persuasionScoresRef.current.length > 0
@@ -207,7 +286,17 @@ export function ZeroSumSplitTrial({
       },
       telemetry: telemetryRef.current,
       weaknessSignals: weaknesses,
-      memoryEvents: [],
+      memoryEvents: [
+        {
+          trialId: "zero-sum-split",
+          summary:
+            params.outcome === "signed"
+              ? `Closed a ${params.finalPlayerPct}/${100 - params.finalPlayerPct} split with ${scenario.rival.name} on turn ${params.turnsUsed}, capturing $${dollarsCaptured.toLocaleString()}.`
+              : `Pushed ${scenario.rival.name} into a $0 walk-away collapse on turn ${params.turnsUsed}.`,
+          sentiment: params.outcome === "signed" ? "positive" : "negative",
+          affectedCastIds: [scenario.rival.id],
+        },
+      ],
       highlights: [
         params.outcome === "signed"
           ? `Closed a ${params.finalPlayerPct}/${100 - params.finalPlayerPct} split on turn ${params.turnsUsed}, capturing $${dollarsCaptured.toLocaleString()}.`
@@ -223,15 +312,18 @@ export function ZeroSumSplitTrial({
     <TrialShell
       title="Zero-Sum Split"
       subtitle={`Negotiate a shrinking prize pool with ${scenario.rival.name} before the deal collapses.`}
-      stepLabel="Skill Arena · Negotiation"
+      stepLabel={stepLabel ?? "Skill Arena · Negotiation"}
+      timeRemainingSec={phase === "active" ? remainingSec : TURN_TIME_LIMIT_SEC}
+      inRedZone={phase === "active" && remainingSec <= 10}
       progressLabel={`Turn ${turn} of ${scenario.maxTurns} · Pool $${currentPool.toLocaleString()}`}
     >
       {phase === "briefing" ? (
         <div className="space-y-6">
           <p className="max-w-2xl text-base text-ink-muted">
             You and {scenario.rival.name} ({scenario.rival.roleTitle}) must sign a split of a{" "}
-            ${scenario.initialPool.toLocaleString()} pool within 4 turns. Every unsigned round burns
-            10% of the total pool. Your rival has a hidden walk-away floor: anchor hard enough to
+            ${scenario.initialPool.toLocaleString()} pool within {scenario.maxTurns} turns. Every
+            unsigned round burns {shrinkPctLabel} of the total pool, and each turn runs on a
+            45-second shot clock. Your rival has a hidden walk-away floor: anchor hard enough to
             capture strong value without triggering a walk-away.
           </p>
           <button
@@ -276,8 +368,17 @@ export function ZeroSumSplitTrial({
                     : "mr-4 bg-panel text-ink"
                 }`}
               >
-                <div className="font-semibold text-brass">{line.speaker}</div>
-                <p className="mt-0.5 text-ink">{line.message}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-brass">{line.speaker}</span>
+                  {line.tone ? (
+                    <span
+                      className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                    >
+                      {line.tone}
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-ink">{line.message}</p>
               </div>
             ))}
             {sending ? (
@@ -287,34 +388,58 @@ export function ZeroSumSplitTrial({
             ) : null}
           </div>
 
+          {rubricNote ? (
+            <div className="rounded-lg border border-hairline bg-panel/80 px-4 py-2.5 text-xs text-ink-muted">
+              <span className="font-semibold text-brass">Table read:</span> {rubricNote}
+            </div>
+          ) : null}
+
           <div className="space-y-4">
             <div className="space-y-2">
-              <div className="flex justify-between text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                 <span className="text-ink-muted">Adjust your share</span>
-                <span className="font-semibold text-brass tabular-nums">
-                  You {proposedPct}% / Rival {100 - proposedPct}%
-                </span>
+                <div className="flex items-center gap-3">
+                  {counterOfferPct !== null && phase === "active" ? (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => {
+                        setProposedPct(counterOfferPct);
+                        studioAudio.play("tick");
+                      }}
+                      className="rounded-lg border border-brass/60 bg-brass-dim px-2.5 py-1 text-xs font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian disabled:opacity-40"
+                    >
+                      Match counter ({counterOfferPct}% / {100 - counterOfferPct}%)
+                    </button>
+                  ) : null}
+                  <span className="font-semibold text-brass tabular-nums">
+                    You {proposedPct}% / Rival {100 - proposedPct}%
+                  </span>
+                </div>
               </div>
               <input
                 type="range"
                 min={25}
                 max={75}
                 step={1}
+                aria-label="Your share percentage"
+                disabled={sending || phase !== "active"}
                 value={proposedPct}
                 onChange={(e) => setProposedPct(Number(e.target.value))}
-                className="brass-slider w-full"
+                className="brass-slider w-full disabled:opacity-50"
               />
             </div>
 
             <div className="flex gap-2">
               <input
                 type="text"
+                maxLength={500}
                 value={rationale}
                 onChange={(e) => setRationale(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    sendOffer();
+                    void sendOffer(false);
                   }
                 }}
                 disabled={sending || phase !== "active"}
@@ -323,7 +448,7 @@ export function ZeroSumSplitTrial({
               />
               <button
                 type="button"
-                onClick={sendOffer}
+                onClick={() => void sendOffer(false)}
                 disabled={sending || !rationale.trim() || phase !== "active"}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-brass px-5 py-2.5 text-sm font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-40"
               >

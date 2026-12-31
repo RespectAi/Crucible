@@ -35,6 +35,8 @@ const ACTION_BUTTONS: Array<{ id: RedlineAction; label: string }> = [
 export function RedlineControlTrial({
   seed,
   mode,
+  stepLabel,
+  focusWeakness,
   onComplete,
 }: TrialComponentProps) {
   const config = useMemo(() => generateRedlineConfig(seed), [seed]);
@@ -52,6 +54,13 @@ export function RedlineControlTrial({
   const overflowRngRef = useRef(createRng(`${seed}-dda-overflow`));
   const adaptiveRef = useRef(createAdaptiveState(1.0));
   const spawnedIdsRef = useRef<Set<string>>(new Set());
+  const resolvedIdsRef = useRef<Set<string>>(new Set());
+  const liveFaultsRef = useRef<ActiveFault[]>([]);
+  const lastRedzoneSecRef = useRef<number>(-1);
+  const hiddenStartMsRef = useRef<number | null>(null);
+  const totalHiddenMsRef = useRef<number>(0);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const tiltFollowupTimerRef = useRef<number | null>(null);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const finishedRef = useRef(false);
 
@@ -59,11 +68,25 @@ export function RedlineControlTrial({
   const inRedZone = phase === "active" && elapsedSec >= config.redZoneStartSec;
 
   useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+      if (tiltFollowupTimerRef.current !== null) {
+        window.clearTimeout(tiltFollowupTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (phase !== "active") return;
 
-    const interval = window.setInterval(() => {
+    const runTick = () => {
+      if (finishedRef.current) return;
+
       const now = Date.now();
-      const dtSec = Math.max(0, Math.min(0.4, (now - lastTickMsRef.current) / 1000));
+      // Unclamped wall-clock delta prevents tab-freeze AFK exploits
+      const dtSec = Math.max(0, (now - lastTickMsRef.current) / 1000);
       lastTickMsRef.current = now;
       const elapsed = (now - startedAtRef.current) / 1000;
       setElapsedSec(elapsed);
@@ -72,21 +95,34 @@ export function RedlineControlTrial({
       const currentTier = adaptiveRef.current.tier;
       effectiveElapsedRef.current += dtSec * currentTier;
 
-      if (elapsed >= config.redZoneStartSec && Math.floor(elapsed) !== Math.floor(elapsed - 0.1)) {
-        studioAudio.play("redzone");
+      if (elapsed >= config.redZoneStartSec) {
+        const currentSecInt = Math.floor(elapsed);
+        if (currentSecInt !== lastRedzoneSecRef.current) {
+          lastRedzoneSecRef.current = currentSecInt;
+          studioAudio.play("redzone");
+        }
       }
 
       // Spawn scheduled faults whose effective spawn time has arrived
       const newlySpawned: ActiveFault[] = [];
+      const wasLargeJump = dtSec > 0.8;
+
       for (const item of config.schedule) {
         if (item.spawnAtSec <= effectiveElapsedRef.current && !spawnedIdsRef.current.has(item.id)) {
           spawnedIdsRef.current.add(item.id);
           const scaledTtlSec = item.ttlSec / Math.pow(currentTier, 0.52);
+          // When recovering from a hidden tab jump, backdate spawn time so overdue faults expire honestly
+          const spawnTimeMs = wasLargeJump
+            ? Math.min(
+                now,
+                startedAtRef.current + (item.spawnAtSec / Math.max(0.85, currentTier)) * 1000
+              )
+            : now;
           newlySpawned.push({
             ...item,
             ttlSec: Number(scaledTtlSec.toFixed(2)),
-            spawnedAtMs: now,
-            expiresAtMs: now + scaledTtlSec * 1000,
+            spawnedAtMs: spawnTimeMs,
+            expiresAtMs: spawnTimeMs + scaledTtlSec * 1000,
           });
         }
       }
@@ -126,68 +162,154 @@ export function RedlineControlTrial({
         nextOverflowAtRef.current = elapsed + (inRZ ? 1.5 : 2.2) / currentTier;
       }
 
-      if (newlySpawned.length > 0) {
+      // Compute expirations and spawns cleanly outside React state updater (StrictMode-safe)
+      const combined = [...liveFaultsRef.current, ...newlySpawned];
+      const stillLive: ActiveFault[] = [];
+      let expiredRealCount = 0;
+      let addedVisibleCount = 0;
+
+      // First resolve expirations on existing faults
+      for (const f of liveFaultsRef.current) {
+        if (now >= f.expiresAtMs) {
+          if (f.priority !== "noise") {
+            expiredRealCount += 1;
+            const tierAtTimeout = adaptiveRef.current.tier;
+            telemetryRef.current.push({
+              type: "fault_action",
+              ts: now,
+              reactionMs: Math.round(f.ttlSec * 1000),
+              remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
+              inRedZone: elapsed >= config.redZoneStartSec,
+              correct: false,
+              meta: {
+                priority: f.priority,
+                reason: "timeout",
+                difficultyTier: tierAtTimeout,
+              },
+            });
+            adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+              correct: false,
+            });
+          }
+        } else {
+          stillLive.push(f);
+        }
+      }
+
+      // Next handle newly spawned faults (reroute occupied stations to any free station 0..5)
+      const occupied = new Set(stillLive.map((f) => f.stationIndex));
+      for (const nf of newlySpawned) {
+        if (now >= nf.expiresAtMs) {
+          // Overdue fault spawned during tab-freeze immediately counts as missed timeout
+          if (nf.priority !== "noise") {
+            expiredRealCount += 1;
+            const tierAtTimeout = adaptiveRef.current.tier;
+            telemetryRef.current.push({
+              type: "fault_action",
+              ts: now,
+              reactionMs: Math.round(nf.ttlSec * 1000),
+              remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
+              inRedZone: nf.spawnAtSec >= config.redZoneStartSec,
+              correct: false,
+              meta: {
+                priority: nf.priority,
+                reason: "timeout",
+                difficultyTier: tierAtTimeout,
+              },
+            });
+            adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+              correct: false,
+            });
+          }
+          continue;
+        }
+
+        let targetStation = nf.stationIndex;
+        if (occupied.has(targetStation)) {
+          let freeIdx = -1;
+          for (let i = 0; i < config.stations.length; i += 1) {
+            const candidate = (nf.stationIndex + i) % config.stations.length;
+            if (!occupied.has(candidate)) {
+              freeIdx = candidate;
+              break;
+            }
+          }
+          if (freeIdx === -1) {
+            continue;
+          }
+          targetStation = freeIdx;
+        }
+
+        const routed: ActiveFault =
+          targetStation === nf.stationIndex
+            ? nf
+            : {
+                ...nf,
+                stationIndex: targetStation,
+                stationName: config.stations[targetStation],
+              };
+        stillLive.push(routed);
+        occupied.add(targetStation);
+        addedVisibleCount += 1;
+      }
+
+      if (addedVisibleCount > 0 && !wasLargeJump) {
         studioAudio.play("alert");
       }
 
-      setActiveFaults((prev) => {
-        const stillLive: ActiveFault[] = [];
-        let expiredRealCount = 0;
+      if (expiredRealCount > 0) {
+        setScoreStats((s) => ({ ...s, missed: s.missed + expiredRealCount }));
+      }
 
-        for (const f of prev) {
-          if (now >= f.expiresAtMs) {
-            if (f.priority !== "noise") {
-              expiredRealCount += 1;
-              const tierAtTimeout = adaptiveRef.current.tier;
-              telemetryRef.current.push({
-                type: "fault_action",
-                ts: now,
-                reactionMs: f.ttlSec * 1000,
-                remainingMs: Math.max(0, (config.durationSec - elapsed) * 1000),
-                inRedZone: elapsed >= config.redZoneStartSec,
-                correct: false,
-                meta: {
-                  priority: f.priority,
-                  reason: "timeout",
-                  difficultyTier: tierAtTimeout,
-                },
-              });
-              adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
-                correct: false,
-              });
-            }
-          } else {
-            stillLive.push(f);
-          }
-        }
-
-        if (expiredRealCount > 0) {
-          setScoreStats((s) => ({ ...s, missed: s.missed + expiredRealCount }));
-        }
-
-        // Prevent stacking two faults on exact same station simultaneously
-        const occupied = new Set(stillLive.map((f) => f.stationIndex));
-        for (const nf of newlySpawned) {
-          if (!occupied.has(nf.stationIndex)) {
-            stillLive.push(nf);
-            occupied.add(nf.stationIndex);
-          }
-        }
-        return stillLive;
-      });
+      // Only trigger state update if live fault list actually changed
+      if (
+        combined.length !== stillLive.length ||
+        addedVisibleCount > 0 ||
+        expiredRealCount > 0
+      ) {
+        liveFaultsRef.current = stillLive;
+        setActiveFaults(stillLive);
+      }
 
       if (elapsed >= config.durationSec && !finishedRef.current) {
         finishedRef.current = true;
         setPhase("done");
         finalizeTrial();
       }
-    }, 100);
+    };
 
-    return () => window.clearInterval(interval);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenStartMsRef.current = Date.now();
+      } else {
+        if (hiddenStartMsRef.current !== null) {
+          totalHiddenMsRef.current += Math.max(0, Date.now() - hiddenStartMsRef.current);
+          hiddenStartMsRef.current = null;
+        }
+        runTick();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    const interval = window.setInterval(runTick, 100);
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearInterval(interval);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, config]);
 
   function startTrial() {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    if (tiltFollowupTimerRef.current !== null) {
+      window.clearTimeout(tiltFollowupTimerRef.current);
+      tiltFollowupTimerRef.current = null;
+    }
+
     const now = Date.now();
     startedAtRef.current = now;
     lastTickMsRef.current = now;
@@ -197,19 +319,80 @@ export function RedlineControlTrial({
     overflowRngRef.current = createRng(`${seed}-dda-overflow`);
     adaptiveRef.current = createAdaptiveState(1.0);
     spawnedIdsRef.current = new Set();
+    resolvedIdsRef.current = new Set();
+    liveFaultsRef.current = [];
+    lastRedzoneSecRef.current = -1;
+    hiddenStartMsRef.current = null;
+    totalHiddenMsRef.current = 0;
     telemetryRef.current = [];
     finishedRef.current = false;
     setElapsedSec(0);
     setActiveFaults([]);
     setScoreStats({ resolved: 0, errors: 0, missed: 0 });
+    setFeedback(null);
     setPhase("active");
     studioAudio.play("confirm");
   }
 
+  function scheduleTiltFollowup() {
+    if (focusWeakness !== "post_error_tilt" || finishedRef.current) return;
+    if (tiltFollowupTimerRef.current !== null) {
+      window.clearTimeout(tiltFollowupTimerRef.current);
+    }
+    tiltFollowupTimerRef.current = window.setTimeout(() => {
+      tiltFollowupTimerRef.current = null;
+      if (finishedRef.current) return;
+
+      const now = Date.now();
+      const elapsed = (now - startedAtRef.current) / 1000;
+      if (elapsed >= config.durationSec - 1.5) return;
+
+      const occupied = new Set(liveFaultsRef.current.map((f) => f.stationIndex));
+      let freeIdx = -1;
+      for (let i = 0; i < config.stations.length; i += 1) {
+        if (!occupied.has(i)) {
+          freeIdx = i;
+          break;
+        }
+      }
+      if (freeIdx === -1) return;
+
+      const rng = overflowRngRef.current;
+      const faultType = rng.pick(config.protocolKey.slice(0, 3));
+      const inRZ = elapsed >= config.redZoneStartSec;
+      const currentTier = adaptiveRef.current.tier;
+      const scaledTtlSec = (inRZ ? 5.6 : 6.8) / Math.pow(currentTier, 0.52);
+      overflowCounterRef.current += 1;
+
+      const followupFault: ActiveFault = {
+        id: `f-tilt-${overflowCounterRef.current}`,
+        spawnAtSec: Number(elapsed.toFixed(1)),
+        stationIndex: freeIdx,
+        stationName: config.stations[freeIdx],
+        faultCode: faultType.code,
+        faultLabel: faultType.label,
+        priority: inRZ ? "critical" : "standard",
+        requiredAction: faultType.requiredAction,
+        ttlSec: Number(scaledTtlSec.toFixed(2)),
+        spawnedAtMs: now,
+        expiresAtMs: now + scaledTtlSec * 1000,
+      };
+
+      const nextLive = [...liveFaultsRef.current, followupFault];
+      liveFaultsRef.current = nextLive;
+      setActiveFaults(nextLive);
+      studioAudio.play("alert");
+    }, 1200);
+  }
+
   function handleStationAction(fault: ActiveFault, action: RedlineAction) {
-    if (phase !== "active") return;
+    if (phase !== "active" || finishedRef.current) return;
+    if (resolvedIdsRef.current.has(fault.id)) return;
+    resolvedIdsRef.current.add(fault.id);
+
     const now = Date.now();
     const reactionMs = Math.max(80, now - fault.spawnedAtMs);
+    const isGhost = fault.priority === "noise" || fault.requiredAction === "ignore";
     const isCorrect = action === fault.requiredAction;
     const elapsed = (now - startedAtRef.current) / 1000;
     const tierSnapshot = adaptiveRef.current.tier;
@@ -226,20 +409,36 @@ export function RedlineControlTrial({
         action,
         expected: fault.requiredAction,
         difficultyTier: tierSnapshot,
+        ghostFalseAlarm: isGhost && !isCorrect,
       },
     });
 
-    adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
-      correct: isCorrect,
-      reactionMs,
-      fastThresholdMs: 1650,
-    });
+    // Sensor Ghosts: dismissing cleanly does NOT climb adaptiveRef streak; wrong fix DOES penalize
+    if (!(isGhost && isCorrect)) {
+      adaptiveRef.current = stepAdaptiveDifficulty(adaptiveRef.current, {
+        correct: isCorrect,
+        reactionMs,
+        fastThresholdMs: 1650,
+      });
+    }
+
+    if (!isCorrect) {
+      scheduleTiltFollowup();
+    }
 
     studioAudio.play(isCorrect ? "confirm" : "error");
     setFeedback({ station: fault.stationIndex, ok: isCorrect });
-    window.setTimeout(() => setFeedback(null), 320);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      feedbackTimerRef.current = null;
+      setFeedback(null);
+    }, 320);
 
-    setActiveFaults((prev) => prev.filter((item) => item.id !== fault.id));
+    const nextLive = liveFaultsRef.current.filter((item) => item.id !== fault.id);
+    liveFaultsRef.current = nextLive;
+    setActiveFaults(nextLive);
     setScoreStats((s) => ({
       ...s,
       resolved: s.resolved + (isCorrect ? 1 : 0),
@@ -248,6 +447,15 @@ export function RedlineControlTrial({
   }
 
   function finalizeTrial() {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    if (tiltFollowupTimerRef.current !== null) {
+      window.clearTimeout(tiltFollowupTimerRef.current);
+      tiltFollowupTimerRef.current = null;
+    }
+
     const summary = analyzeRedlineTelemetry(telemetryRef.current);
     const tilt = analyzePostErrorTilt(telemetryRef.current, ["fault_action"]);
     const weaknesses = [
@@ -255,9 +463,29 @@ export function RedlineControlTrial({
       ...buildWeaknessFromTilt(tilt, "pressure", "redline-control"),
     ];
 
+    const isAfk = summary.totalActions === 0 || summary.resolvedCount === 0;
+    if (isAfk) {
+      weaknesses.push({
+        id: "afk_disengagement",
+        domain: "pressure",
+        title: "Disengaged during live triage",
+        severity: "high",
+        evidence:
+          totalHiddenMsRef.current >= 10000
+            ? `Tab remained inactive for ${Math.round(totalHiddenMsRef.current / 1000)}s while faults expired unresolved.`
+            : "Zero studio faults were resolved across the 60-second Redline Control run.",
+        trialId: "redline-control",
+      });
+    }
+
     const decayPenalty = Math.max(0, summary.accuracyDecay) * 0.42;
     const panicPenalty = summary.panicMisclicks * 4;
-    const speedBonus = summary.avgReactionMs < 2100 ? 5 : 0;
+    const speedBonus =
+      summary.resolvedCount >= 6 &&
+      summary.avgReactionMs > 0 &&
+      summary.avgReactionMs < 2100
+        ? 5
+        : 0;
 
     const classicScore =
       summary.baselineAccuracy * 0.42 +
@@ -273,15 +501,20 @@ export function RedlineControlTrial({
         ? Math.max(classicScore, summary.difficultyAdjustedScore - decayPenalty * 0.35 - panicPenalty * 0.7)
         : classicScore;
 
-    const rawScore = Math.max(12, Math.min(98, Math.round(blended)));
+    const rawScore = isAfk
+      ? Math.min(15, Math.max(10, Math.round(blended)))
+      : Math.max(12, Math.min(98, Math.round(blended)));
 
-    const adaptabilityContribution = Math.max(
-      18,
-      Math.min(95, Math.round(summary.redZoneAccuracy - summary.panicMisclicks * 3))
-    );
+    const adaptabilityContribution = isAfk
+      ? 15
+      : Math.max(
+          18,
+          Math.min(95, Math.round(summary.redZoneAccuracy - summary.panicMisclicks * 3))
+        );
 
-    const highlightText =
-      adaptiveRef.current.peakTier >= 1.35 && rawScore >= 84
+    const highlightText = isAfk
+      ? "Zero faults were cleared during the 60-second Redline Control window."
+      : adaptiveRef.current.peakTier >= 1.35 && rawScore >= 84
         ? `Sustained high-tempo triage composure through escalating fault density with ${summary.redZoneAccuracy}% red-zone accuracy.`
         : summary.accuracyDecay <= 6
           ? `Held ${summary.redZoneAccuracy}% accuracy inside the crimson countdown with virtually zero stress decay.`
@@ -296,6 +529,7 @@ export function RedlineControlTrial({
       primaryDomain: "pressure",
       rawScore,
       subMetrics: {
+        totalActions: summary.totalActions,
         baselineAccuracy: summary.baselineAccuracy,
         redZoneAccuracy: summary.redZoneAccuracy,
         accuracyDecay: summary.accuracyDecay,
@@ -304,6 +538,7 @@ export function RedlineControlTrial({
         postErrorAccuracy: tilt.postErrorAccuracy,
         postErrorTiltDrop: tilt.tiltDrop,
         peakDifficultyTier: adaptiveRef.current.peakTier,
+        breakingPointTier: adaptiveRef.current.breakingPointTier ?? 0,
       },
       domainContributions: {
         pressure: rawScore,
@@ -334,7 +569,7 @@ export function RedlineControlTrial({
     <TrialShell
       title="Redline Control"
       subtitle="Clear studio faults using this run's randomized protocol key while ignoring false sensor ghosts."
-      stepLabel={mode === "gauntlet" ? "Trial 1 of 6" : "Arena drill"}
+      stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 1 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? timeRemainingSec : config.durationSec}
       inRedZone={inRedZone}
       progressLabel={
