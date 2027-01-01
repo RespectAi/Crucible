@@ -10,12 +10,41 @@ export type SoundCue =
   | "comms"
   | "dossier_reveal";
 
+let hasUserGesture = false;
+let gestureListenerRegistered = false;
+
+function ensureGestureListeners(): void {
+  if (gestureListenerRegistered || typeof window === "undefined") return;
+  gestureListenerRegistered = true;
+
+  const markGesture = () => {
+    hasUserGesture = true;
+    window.removeEventListener("pointerdown", markGesture);
+    window.removeEventListener("keydown", markGesture);
+  };
+
+  window.addEventListener("pointerdown", markGesture, { passive: true });
+  window.addEventListener("keydown", markGesture, { passive: true });
+}
+
+function canAutoplayDossierReveal(): boolean {
+  if (hasUserGesture) return true;
+  if (typeof navigator !== "undefined") {
+    return Boolean(
+      (navigator as { userActivation?: { hasBeenActive?: boolean } }).userActivation
+        ?.hasBeenActive
+    );
+  }
+  return false;
+}
+
 class StudioAudioEngine {
   private ctx: AudioContext | null = null;
   private masterBus: AudioNode | null = null;
   private enabled = true;
 
   public setEnabled(enabled: boolean): void {
+    ensureGestureListeners();
     this.enabled = enabled;
   }
 
@@ -113,6 +142,10 @@ class StudioAudioEngine {
   }
 
   public play(cue: SoundCue): void {
+    ensureGestureListeners();
+    if (cue === "dossier_reveal" && !this.ctx && !canAutoplayDossierReveal()) {
+      return;
+    }
     const bus = this.getBus();
     if (!bus) return;
 

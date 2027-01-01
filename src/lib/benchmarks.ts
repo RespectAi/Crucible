@@ -19,9 +19,9 @@ export interface BenchmarkComparison {
 }
 
 /**
- * Research-grounded adult normative baselines mapped to CRUCIBLE's 0-100 behavioral scale.
- * Derived from published healthy-adult distributions across WCST, Iowa Gambling Task,
- * dual-task time-pressure cognition, combinatorial deduction, SJT leadership, and Ultimatum bargaining.
+ * Estimated pre-cohort reference bands modeled on published behavioral paradigms
+ * (WCST, Iowa Gambling Task, dual-task stress, combinatorial deduction, SJT leadership,
+ * and Ultimatum bargaining), not live cohort data yet.
  */
 export const DOMAIN_BENCHMARKS: Record<SkillDomain, DomainBenchmark> = {
   pressure: {

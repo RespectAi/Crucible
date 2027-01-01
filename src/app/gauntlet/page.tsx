@@ -3,6 +3,9 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, RotateCcw, Swords } from "lucide-react";
+import { CastPortrait } from "@/components/cast/CastPortrait";
+import { ControlRoomInterstitial } from "@/components/gauntlet/ControlRoomInterstitial";
+import { DossierSynthesisScreen } from "@/components/gauntlet/DossierSynthesisScreen";
 import { StudioHeader } from "@/components/layout/StudioHeader";
 import { TrialRunner } from "@/components/trials/TrialRunner";
 import { requestDebrief } from "@/lib/ai/client";
@@ -348,6 +351,11 @@ export default function GauntletPage() {
                 In-progress season for <strong>{savedSession.handle}</strong> (
                 {savedSession.results.length} of {savedTotalTrials} trials logged).
               </p>
+              {challengeInfo?.seed && savedSession.seasonSeed !== challengeInfo.seed ? (
+                <p className="text-xs font-medium text-ink-muted">
+                  Resuming replaces the incoming challenge link for seed {challengeInfo.seed}.
+                </p>
+              ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <button
@@ -563,9 +571,13 @@ export default function GauntletPage() {
                   className="rounded-xl border border-hairline bg-panel p-5 space-y-2"
                 >
                   <div className="flex items-center gap-3.5">
-                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-brass/50 bg-brass-dim font-display text-base font-bold text-brass">
-                      {member.initials}
-                    </div>
+                    <CastPortrait
+                      castId={member.id}
+                      name={member.name}
+                      initials={member.initials}
+                      size="md"
+                      stance={member.stanceLabel}
+                    />
                     <div>
                       <div className="font-display text-lg font-semibold text-ink">
                         {member.name}
@@ -612,57 +624,22 @@ export default function GauntletPage() {
         ) : null}
 
         {stage === "interstitial" && lastResult && nextTrial ? (
-          <section className="mx-auto max-w-3xl space-y-8 rounded-2xl border border-hairline bg-studio p-6 sm:p-10">
-            <div className="space-y-2 border-b border-hairline pb-6">
-              <div className="text-sm font-semibold text-brass tabular-nums">
-                Trial {trialIndex + 1} of {activeSequence.length} logged
-              </div>
-              <h1 className="font-display text-3xl font-bold tracking-tight text-ink">
-                Telemetry sealed. The cast noticed your play.
-              </h1>
-              <p className="text-base text-ink-muted">
-                Psychometric scores stay hidden until the full season concludes so you stay
-                unbiased, but here is what entered the studio record:
-              </p>
-            </div>
-
-            {lastResult.memoryEvents.length > 0 ? (
-              <div className="rounded-xl border border-hairline bg-panel p-5 text-base text-ink">
-                {lastResult.memoryEvents[0].summary}
-              </div>
-            ) : null}
-
-            <div className="space-y-2">
-              <div className="text-sm font-semibold text-ink-muted">Up next</div>
-              <div className="font-display text-2xl font-semibold text-ink">
-                Trial {trialIndex + 2}: {nextTrial.title}
-              </div>
-              <p className="text-base text-ink-muted">{nextTrial.subtitle}</p>
-            </div>
-
-            <div className="flex justify-end border-t border-hairline pt-6">
-              <button
-                type="button"
-                onClick={() => startTrialStage(trialIndex + 1)}
-                className="inline-flex items-center gap-2 rounded-xl bg-brass px-7 py-3.5 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright"
-              >
-                <span>Enter {nextTrial.title}</span>
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </section>
+          <ControlRoomInterstitial
+            completedTrialIndex={trialIndex}
+            totalTrials={activeSequence.length}
+            lastResult={lastResult}
+            nextTrial={nextTrial}
+            cast={cast}
+            contestantHandle={handle.trim() || "Contestant"}
+            onEnterNext={() => startTrialStage(trialIndex + 1)}
+          />
         ) : null}
 
         {stage === "synthesizing" ? (
-          <section className="mx-auto max-w-2xl rounded-2xl border border-hairline bg-studio p-10 text-center">
-            <h1 className="font-display text-2xl font-semibold text-ink">
-              Compiling your Performance Dossier
-            </h1>
-            <p className="mt-3 text-base text-ink-muted">
-              Cross-validating hidden behavioral telemetry, extracting weaknesses, and gathering
-              final castmate debrief quotes...
-            </p>
-          </section>
+          <DossierSynthesisScreen
+            seasonFormat={seasonFormat}
+            contestantHandle={handle.trim() || "Contestant"}
+          />
         ) : null}
       </main>
     </div>

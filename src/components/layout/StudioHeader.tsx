@@ -52,7 +52,7 @@ export function StudioHeader({
 
   return (
     <header
-      className={`sticky top-0 z-40 w-full transition-colors duration-200 ${
+      className={`no-print sticky top-0 z-40 w-full transition-colors duration-200 ${
         solidHeader
           ? "border-b border-hairline bg-obsidian/92 backdrop-blur-md"
           : "border-b border-transparent bg-transparent"

@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
+import { CastPortrait } from "@/components/cast/CastPortrait";
+import { CastStrip } from "@/components/cast/CastStrip";
 import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
 import type { CastTurnResponse } from "@/lib/ai/fallback";
 import { studioAudio } from "@/lib/audio";
@@ -13,7 +15,7 @@ import {
   buildWeaknessFromHesitation,
 } from "@/lib/telemetry";
 import { generateDeadlockScenario } from "@/lib/trials/generators";
-import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
+import type { CastMember, TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
@@ -51,6 +53,9 @@ export function DeadlockCommandTrial({
   const [phase, setPhase] = useState<"briefing" | "active" | "submitting" | "done">("briefing");
   const [remainingSec, setRemainingSec] = useState(300);
   const [chat, setChat] = useState<ChatLine[]>([]);
+  const [liveCast, setLiveCast] = useState<CastMember[]>(activeCast);
+  const [liveTones, setLiveTones] = useState<Record<string, CastTone>>({});
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [tableNote, setTableNote] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -135,6 +140,9 @@ export function DeadlockCommandTrial({
         message: o.text,
       }))
     );
+    setLiveCast(activeCast);
+    setLiveTones({});
+    setActiveSpeakerId(scenario.openingObjections[scenario.openingObjections.length - 1]?.castId ?? null);
     setTableNote("");
     setAssignments({
       [scenario.tasks[0].id]: activeCast[0]?.id ?? "",
@@ -226,6 +234,23 @@ export function DeadlockCommandTrial({
       }
       for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
         threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+      }
+      setLiveCast(
+        getLiveCastWithDeltas(
+          activeCast,
+          trustDeltasRef.current,
+          threatDeltasRef.current
+        )
+      );
+      if (data.replies.length > 0) {
+        setLiveTones((prev) => {
+          const next = { ...prev };
+          for (const reply of data.replies) {
+            next[reply.castId] = reply.tone;
+          }
+          return next;
+        });
+        setActiveSpeakerId(data.replies[data.replies.length - 1]?.castId ?? null);
       }
 
       setChat((prev) => [
@@ -441,6 +466,12 @@ export function DeadlockCommandTrial({
         <div className="grid gap-8 lg:grid-cols-12">
           {/* Left: Live AI War-Room Chat */}
           <div className="flex flex-col space-y-4 lg:col-span-7">
+            <CastStrip
+              cast={liveCast}
+              tones={liveTones}
+              activeSpeakerId={activeSpeakerId}
+            />
+
             <div className="flex items-center justify-between gap-2">
               <div className="text-sm font-semibold text-ink">Live team comms</div>
               {tableNote ? (
@@ -454,28 +485,53 @@ export function DeadlockCommandTrial({
               aria-live="polite"
               className="max-h-[340px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
             >
-              {chat.map((line, idx) => (
-                <div
-                  key={idx}
-                  className={`rounded-lg px-3.5 py-2.5 text-sm ${
-                    line.isPlayer
-                      ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
-                      : "mr-4 bg-panel text-ink"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-brass">{line.speaker}</span>
-                    {line.tone ? (
-                      <span
-                        className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
-                      >
-                        {line.tone}
-                      </span>
-                    ) : null}
+              {chat.map((line, idx) => {
+                const speakerMember = line.isPlayer
+                  ? undefined
+                  : (line.castId
+                      ? liveCast.find((c) => c.id === line.castId)
+                      : liveCast.find(
+                          (c) =>
+                            c.name.toLowerCase() === line.speaker.toLowerCase() ||
+                            c.name.split(" ")[0].toLowerCase() === line.speaker.toLowerCase()
+                        ));
+
+                return (
+                  <div
+                    key={idx}
+                    className={`rounded-lg px-3.5 py-2.5 text-sm ${
+                      line.isPlayer
+                        ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
+                        : "mr-4 bg-panel text-ink"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {speakerMember ? (
+                        <CastPortrait
+                          castId={speakerMember.id}
+                          name={speakerMember.name}
+                          initials={speakerMember.initials}
+                          size="xs"
+                          stance={speakerMember.stanceLabel}
+                        />
+                      ) : null}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-brass">{line.speaker}</span>
+                          {line.tone ? (
+                            <span
+                              className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                            >
+                              {line.tone}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 text-ink">{line.message}</p>
+                      </div>
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-ink">{line.message}</p>
-                </div>
-              ))}
+                );
+              })}
               {sending ? (
                 <div className="text-sm text-ink-muted">Castmates are reacting...</div>
               ) : null}

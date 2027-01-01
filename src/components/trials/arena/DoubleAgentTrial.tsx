@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EyeOff, Send } from "lucide-react";
+import { CastPortrait } from "@/components/cast/CastPortrait";
+import { CastStrip } from "@/components/cast/CastStrip";
 import { studioAudio } from "@/lib/audio";
 import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
 import { getLiveCastWithDeltas } from "@/lib/cast";
@@ -19,6 +21,7 @@ import type { TrialComponentProps } from "../TrialTypes";
 type CastTone = "convinced" | "skeptical" | "defensive" | "calculating";
 
 interface DialogueLine {
+  castId?: string;
   speaker: string;
   message: string;
   isPlayer?: boolean;
@@ -58,19 +61,6 @@ function getScapegoatReadout(heat: number): { label: string; badgeClass: string 
   return { label: "On the Hook", badgeClass: "border-verified bg-verified-dim text-verified" };
 }
 
-function getStanceClass(stance?: string): string {
-  switch (stance) {
-    case "Warming":
-      return "text-verified";
-    case "Locked in":
-      return "text-redzone-ink";
-    case "Guarded":
-      return "text-brass";
-    default:
-      return "text-ink-muted";
-  }
-}
-
 export function DoubleAgentTrial({
   seed,
   mode,
@@ -90,6 +80,8 @@ export function DoubleAgentTrial({
   const [suspicion, setSuspicion] = useState(38); // Lower is better (keep cover intact)
   const [scapegoatHeat, setScapegoatHeat] = useState(22); // Higher is better (shift blame subtly)
   const [liveCast, setLiveCast] = useState<CastMember[]>(cast);
+  const [liveTones, setLiveTones] = useState<Record<string, CastTone>>({});
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [finalClosing, setFinalClosing] = useState("");
   const [aiSource, setAiSource] = useState<"ai" | "fallback">("fallback");
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
@@ -169,12 +161,15 @@ export function DoubleAgentTrial({
     sendingRef.current = false;
 
     setLiveCast(cast);
+    setLiveTones({ [scenario.sharpInterrogator.id]: "skeptical" });
+    setActiveSpeakerId(scenario.sharpInterrogator.id);
     setMessages([
       {
         speaker: "Studio Host",
         message: `Secret briefing locked. You alone know what you did during ${scenario.title}. Stay calm, read emotions, and keep the room focused away from you.`,
       },
       {
+        castId: scenario.sharpInterrogator.id,
         speaker: scenario.sharpInterrogator.name,
         message: scenario.openingQuestion,
         tone: "skeptical",
@@ -274,9 +269,25 @@ export function DoubleAgentTrial({
       }
       setLiveCast(getLiveCastWithDeltas(cast, trustDeltasRef.current, threatDeltasRef.current));
 
+      if (data.replies.length > 0) {
+        setLiveTones((prev) => {
+          const next = { ...prev };
+          for (const reply of data.replies) {
+            next[reply.castId] = reply.tone;
+          }
+          return next;
+        });
+        setActiveSpeakerId(data.replies[data.replies.length - 1]?.castId ?? null);
+      }
+
       setMessages((prev) => [
         ...prev,
-        ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message, tone: r.tone })),
+        ...data.replies.map((r) => ({
+          castId: r.castId,
+          speaker: r.speaker,
+          message: r.message,
+          tone: r.tone,
+        })),
       ]);
       studioAudio.play("comms");
     } catch {
@@ -501,21 +512,11 @@ export function DoubleAgentTrial({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {liveCast.map((member) => (
-                  <div
-                    key={member.id}
-                    className="rounded-lg border border-hairline bg-obsidian/60 px-2.5 py-1.5 text-xs"
-                  >
-                    <div className="truncate font-semibold text-ink">
-                      {member.name.split(" ")[0]}
-                    </div>
-                    <div className={`font-medium ${getStanceClass(member.stanceLabel)}`}>
-                      {member.stanceLabel ?? "Watchful"}
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <CastStrip
+                cast={liveCast}
+                tones={liveTones}
+                activeSpeakerId={activeSpeakerId}
+              />
             </div>
 
             <div
@@ -523,28 +524,53 @@ export function DoubleAgentTrial({
               aria-live="polite"
               className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
             >
-              {messages.map((line, idx) => (
-                <div
-                  key={idx}
-                  className={`rounded-lg px-3.5 py-2.5 text-sm ${
-                    line.isPlayer
-                      ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
-                      : "mr-4 bg-panel text-ink"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-brass">{line.speaker}</span>
-                    {line.tone ? (
-                      <span
-                        className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
-                      >
-                        {line.tone}
-                      </span>
-                    ) : null}
+              {messages.map((line, idx) => {
+                const speakerMember = line.isPlayer
+                  ? undefined
+                  : (line.castId
+                      ? liveCast.find((c) => c.id === line.castId)
+                      : liveCast.find(
+                          (c) =>
+                            c.name.toLowerCase() === line.speaker.toLowerCase() ||
+                            c.name.split(" ")[0].toLowerCase() === line.speaker.toLowerCase()
+                        ));
+
+                return (
+                  <div
+                    key={idx}
+                    className={`rounded-lg px-3.5 py-2.5 text-sm ${
+                      line.isPlayer
+                        ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
+                        : "mr-4 bg-panel text-ink"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {speakerMember ? (
+                        <CastPortrait
+                          castId={speakerMember.id}
+                          name={speakerMember.name}
+                          initials={speakerMember.initials}
+                          size="xs"
+                          stance={speakerMember.stanceLabel}
+                        />
+                      ) : null}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-brass">{line.speaker}</span>
+                          {line.tone ? (
+                            <span
+                              className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                            >
+                              {line.tone}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-1 text-ink">{line.message}</p>
+                      </div>
+                    </div>
                   </div>
-                  <p className="mt-1 text-ink">{line.message}</p>
-                </div>
-              ))}
+                );
+              })}
               {sending ? (
                 <div className="text-sm text-ink-muted">Castmates are weighing your tone...</div>
               ) : null}

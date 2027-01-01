@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
+import { CastPortrait } from "@/components/cast/CastPortrait";
 import { studioAudio } from "@/lib/audio";
 import { requestCastTurn } from "@/lib/ai/client";
 import { generateNegotiationScenario } from "@/lib/trials/generators";
@@ -12,6 +13,7 @@ import type { TrialComponentProps } from "../TrialTypes";
 type RivalTone = "convinced" | "skeptical" | "defensive" | "calculating";
 
 interface DealLine {
+  castId?: string;
   speaker: string;
   message: string;
   isPlayer?: boolean;
@@ -43,6 +45,8 @@ export function ZeroSumSplitTrial({
   const [rationale, setRationale] = useState("");
   const [sending, setSending] = useState(false);
   const [lines, setLines] = useState<DealLine[]>([]);
+  const [rivalTone, setRivalTone] = useState<RivalTone>("calculating");
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [counterOfferPct, setCounterOfferPct] = useState<number | null>(null);
   const [rubricNote, setRubricNote] = useState<string | null>(null);
   const [lastAiSource, setLastAiSource] = useState<"ai" | "fallback" | null>(null);
@@ -117,11 +121,14 @@ export function ZeroSumSplitTrial({
     setLastAiSource(null);
     setLines([
       {
+        castId: scenario.rival.id,
         speaker: scenario.rival.name,
         message: `There is $${scenario.initialPool.toLocaleString()} on the table, and we burn ${shrinkPctLabel} every round we stall. Make me an offer I can actually sign.`,
         tone: "calculating",
       },
     ]);
+    setRivalTone("calculating");
+    setActiveSpeakerId(scenario.rival.id);
     setPhase("active");
     studioAudio.play("confirm");
   }
@@ -176,9 +183,11 @@ export function ZeroSumSplitTrial({
 
     const reply = data.replies[0];
     if (reply) {
+      setRivalTone(reply.tone);
+      setActiveSpeakerId(reply.castId);
       setLines((prev) => [
         ...prev,
-        { speaker: reply.speaker, message: reply.message, tone: reply.tone },
+        { castId: reply.castId, speaker: reply.speaker, message: reply.message, tone: reply.tone },
       ]);
     }
 
@@ -353,6 +362,30 @@ export function ZeroSumSplitTrial({
         </div>
       ) : (
         <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-hairline bg-panel px-4 py-3">
+            <div className="flex items-center gap-3">
+              <CastPortrait
+                castId={scenario.rival.id}
+                name={scenario.rival.name}
+                initials={scenario.rival.initials}
+                size="sm"
+                activeSpeaker={activeSpeakerId === scenario.rival.id}
+                stance={scenario.rival.stanceLabel}
+              />
+              <div>
+                <div className="font-display text-sm font-semibold text-ink">
+                  {scenario.rival.name}
+                </div>
+                <div className="text-xs text-ink-muted">{scenario.rival.roleTitle}</div>
+              </div>
+            </div>
+            <span
+              className={`rounded-md border px-2.5 py-0.5 text-xs font-semibold capitalize ${TONE_BADGE_STYLES[rivalTone]}`}
+            >
+              {rivalTone}
+            </span>
+          </div>
+
           <div className="grid grid-cols-3 gap-4 border-b border-hairline pb-4 tabular-nums">
             <div>
               <div className="text-sm text-ink-muted">Live prize pool</div>
@@ -380,28 +413,54 @@ export function ZeroSumSplitTrial({
             aria-live="polite"
             className="max-h-[260px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
           >
-            {lines.map((line, idx) => (
-              <div
-                key={idx}
-                className={`rounded-lg px-3.5 py-2.5 text-sm ${
-                  line.isPlayer
-                    ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
-                    : "mr-4 bg-panel text-ink"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-brass">{line.speaker}</span>
-                  {line.tone ? (
-                    <span
-                      className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
-                    >
-                      {line.tone}
-                    </span>
-                  ) : null}
+            {lines.map((line, idx) => {
+              const speakerMember = line.isPlayer
+                ? undefined
+                : (line.castId === scenario.rival.id ||
+                    line.speaker.toLowerCase() === scenario.rival.name.toLowerCase()
+                    ? scenario.rival
+                    : cast.find(
+                        (c) =>
+                          (line.castId && c.id === line.castId) ||
+                          c.name.toLowerCase() === line.speaker.toLowerCase()
+                      ));
+
+              return (
+                <div
+                  key={idx}
+                  className={`rounded-lg px-3.5 py-2.5 text-sm ${
+                    line.isPlayer
+                      ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
+                      : "mr-4 bg-panel text-ink"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    {speakerMember ? (
+                      <CastPortrait
+                        castId={speakerMember.id}
+                        name={speakerMember.name}
+                        initials={speakerMember.initials}
+                        size="xs"
+                        stance={speakerMember.stanceLabel}
+                      />
+                    ) : null}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-brass">{line.speaker}</span>
+                        {line.tone ? (
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-xs font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                          >
+                            {line.tone}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-ink">{line.message}</p>
+                    </div>
+                  </div>
                 </div>
-                <p className="mt-1 text-ink">{line.message}</p>
-              </div>
-            ))}
+              );
+            })}
             {sending ? (
               <div className="text-sm text-ink-muted">
                 {scenario.rival.name} is weighing your offer...

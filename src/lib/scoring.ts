@@ -1077,6 +1077,7 @@ export function buildStrengthDossier(params: {
     executiveSummary,
     aiCoachingNote: params.aiDebrief?.aiCoachingNote,
     trialResults: params.trialResults,
+    castSnapshot: params.cast.map((c) => ({ ...c, memoryNotes: [...c.memoryNotes] })),
     forensics,
   };
 }

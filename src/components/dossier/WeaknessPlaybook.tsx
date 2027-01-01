@@ -69,36 +69,46 @@ export function WeaknessPlaybook({
       <div className="space-y-4">
         <div className="text-sm font-semibold text-ink">Actionable training plan</div>
         <div className="grid gap-4 lg:grid-cols-3">
-          {improvementPlan.map((area) => (
-            <div
-              key={area.domain}
-              className="flex flex-col justify-between rounded-xl border border-hairline bg-panel p-5"
-            >
-              <div className="space-y-3">
-                <div className="flex items-baseline justify-between gap-2">
-                  <h3 className="font-display text-lg font-semibold text-ink">
-                    {area.label}
-                  </h3>
-                  <span className="text-sm font-semibold text-brass tabular-nums">
-                    {area.currentScore} to {area.targetScore}
-                  </span>
-                </div>
-                <p className="text-sm text-ink-muted">{area.diagnosis}</p>
-                <div className="border-t border-hairline pt-3 text-sm text-ink">
-                  <span className="font-semibold text-brass">Real-life adjustment: </span>
-                  {area.realLifeHabit}
-                </div>
-              </div>
+          {improvementPlan.map((area) => {
+            const matchingWeakness =
+              weaknesses.find(
+                (w) => w.domain === area.domain && w.severity === "high"
+              ) ?? weaknesses.find((w) => w.domain === area.domain);
+            const href = matchingWeakness
+              ? `/arena/${area.recommendedTrialId}?focus=${encodeURIComponent(matchingWeakness.id)}`
+              : `/arena/${area.recommendedTrialId}`;
 
-              <Link
-                href={`/arena/${area.recommendedTrialId}`}
-                className="mt-5 inline-flex items-center gap-1.5 text-sm font-semibold text-brass transition-colors duration-150 hover:text-brass-bright"
+            return (
+              <div
+                key={area.domain}
+                className="flex flex-col justify-between rounded-xl border border-hairline bg-panel p-5"
               >
-                <span>Train with {area.recommendedTrialTitle}</span>
-                <ArrowRight className="h-4 w-4" />
-              </Link>
-            </div>
-          ))}
+                <div className="space-y-3">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h3 className="font-display text-lg font-semibold text-ink">
+                      {area.label}
+                    </h3>
+                    <span className="text-sm font-semibold text-brass tabular-nums">
+                      {area.currentScore} to {area.targetScore}
+                    </span>
+                  </div>
+                  <p className="text-sm text-ink-muted">{area.diagnosis}</p>
+                  <div className="border-t border-hairline pt-3 text-sm text-ink">
+                    <span className="font-semibold text-brass">Real-life adjustment: </span>
+                    {area.realLifeHabit}
+                  </div>
+                </div>
+
+                <Link
+                  href={href}
+                  className="mt-5 inline-flex items-center gap-1.5 text-sm font-semibold text-brass transition-colors duration-150 hover:text-brass-bright"
+                >
+                  <span>Train with {area.recommendedTrialTitle}</span>
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              </div>
+            );
+          })}
         </div>
       </div>
     </section>

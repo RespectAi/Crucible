@@ -1,5 +1,6 @@
 "use client";
 
+import { CastPortrait } from "@/components/cast/CastPortrait";
 import type { CastDebriefQuote, ShowFitEntry } from "@/lib/types";
 
 interface ShowFitMatrixProps {
@@ -65,15 +66,22 @@ export function ShowFitMatrix({ showFits, castDebrief }: ShowFitMatrixProps) {
               key={item.castId}
               className="rounded-xl border border-hairline bg-studio p-5"
             >
-              <div className="flex items-baseline justify-between gap-2">
-                <div>
-                  <div className="font-display text-base font-semibold text-ink">
-                    {item.name}
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <CastPortrait
+                    castId={item.castId}
+                    name={item.name}
+                    size="sm"
+                  />
+                  <div>
+                    <div className="font-display text-base font-semibold text-ink">
+                      {item.name}
+                    </div>
+                    <div className="text-sm text-ink-muted">{item.roleTitle}</div>
                   </div>
-                  <div className="text-sm text-ink-muted">{item.roleTitle}</div>
                 </div>
                 <span
-                  className={`text-sm font-semibold capitalize ${
+                  className={`shrink-0 text-sm font-semibold capitalize ${
                     item.verdict === "ally"
                       ? "text-verified"
                       : item.verdict === "rival"

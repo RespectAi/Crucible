@@ -927,38 +927,58 @@ export function fallbackConfessional(params: {
     (a, b) => Math.abs(b.threat - b.trust) - Math.abs(a.threat - a.trust)
   );
   const picked = sortedByImpact.slice(0, 2);
-  const topHighlight = params.highlights[0]?.replace(/\.$/, "") ?? `${params.trialTitle} execution`;
-  const topWeakness = params.weaknessNotes?.[0]?.replace(/\.$/, "");
+  const performanceBand: "strong" | "mixed" | "shaky" =
+    params.rawScore >= 76 ? "strong" : params.rawScore >= 55 ? "mixed" : "shaky";
+
+  const hasNumericScore = (text: string) =>
+    /\d+\s*(?:%|\/\s*100)|\b\d{2,3}\b/.test(text);
+
+  const rawHighlight = params.highlights[0]?.replace(/\.$/, "").trim() ?? "";
+  const safeHighlight =
+    rawHighlight && !hasNumericScore(rawHighlight) ? rawHighlight : "";
+
+  const rawWeakness = params.weaknessNotes?.[0]?.replace(/\.$/, "").trim() ?? "";
+  const safeWeakness =
+    rawWeakness && !hasNumericScore(rawWeakness) ? rawWeakness : "";
 
   const lines = picked.map((member, idx) => {
     const bible = CAST_VOICE_BIBLE[member.id];
-    const memoryRef = latestMemoryClause(member);
-    const highScore = params.rawScore >= 75;
-    const lowScore = params.rawScore < 55;
+    const rawMemory = latestMemoryClause(member);
+    const memoryRef = rawMemory && !hasNumericScore(rawMemory) ? rawMemory : "";
 
     let quote: string;
     if (member.id === "kira") {
-      quote = highScore
-        ? `${params.playerHandle} posted ${params.rawScore} in ${params.trialTitle}. Clean execution on ${topHighlight}, which moves them straight up my threat board.${memoryRef}`
-        : `A ${params.rawScore} in ${params.trialTitle} tells me the cracks are real.${topWeakness ? ` ${topWeakness}.` : ""} I am logging that for the elimination table.`;
+      quote =
+        performanceBand === "strong"
+          ? `${params.playerHandle} turned in a strong showing in ${params.trialTitle}.${safeHighlight ? ` Clean execution on ${safeHighlight}, which moves them straight up my threat board.` : " That kind of control moves them straight up my threat board."}${memoryRef}`
+          : performanceBand === "mixed"
+            ? `${params.playerHandle} left a mixed signal in ${params.trialTitle}.${safeWeakness ? ` ${safeWeakness}.` : ""} Enough discipline to survive, enough friction to track closely.${memoryRef}`
+            : `A shaky run in ${params.trialTitle} tells me the cracks are real.${safeWeakness ? ` ${safeWeakness}.` : ""} I am logging that for the elimination table.`;
     } else if (member.id === "devon") {
-      quote = highScore
-        ? `${params.playerHandle} actually had the nerve to pull off ${params.rawScore} in ${params.trialTitle}. Respect the play, but nobody stays that sharp forever.`
-        : lowScore
-          ? `Blood in the water after ${params.trialTitle}. Dropping to ${params.rawScore} means ${params.playerHandle} flinched when the stakes spiked.`
-          : `${params.playerHandle} survived ${params.trialTitle} with ${params.rawScore}, though I still think they hedged instead of swinging for the ceiling.`;
+      quote =
+        performanceBand === "strong"
+          ? `${params.playerHandle} actually had the nerve to deliver a strong play in ${params.trialTitle}. Respect the swing, but nobody stays that sharp forever.`
+          : performanceBand === "shaky"
+            ? `Blood in the water after ${params.trialTitle}. A shaky stretch like that means ${params.playerHandle} flinched when the stakes spiked.`
+            : `${params.playerHandle} put together a mixed run in ${params.trialTitle}, holding ground while hedging instead of swinging for the ceiling.`;
     } else if (member.id === "amara") {
-      quote = highScore
-        ? `I watched ${params.playerHandle} stay steady through ${params.trialTitle} and hit ${params.rawScore}. That kind of composure makes them an ally worth keeping if they stay loyal.`
-        : `You could feel the tension around ${params.playerHandle} in ${params.trialTitle}.${memoryRef} A ${params.rawScore} leaves the room wondering who actually holds under pressure.`;
+      quote =
+        performanceBand === "strong"
+          ? `I watched ${params.playerHandle} stay steady through a strong run in ${params.trialTitle}. That kind of composure makes them an ally worth keeping if they stay loyal.`
+          : performanceBand === "mixed"
+            ? `You could read both grit and tension from ${params.playerHandle} in ${params.trialTitle}.${memoryRef} A mixed showing leaves the room watching their next call closely.`
+            : `You could feel the tension around ${params.playerHandle} in ${params.trialTitle}.${memoryRef} A shaky finish leaves the room wondering who actually holds under pressure.`;
     } else if (member.id === "toby") {
-      quote = highScore
-        ? `Scoring ${params.rawScore} in ${params.trialTitle} changes the vote math immediately. Everyone who ignores ${params.playerHandle} right now is mispricing the endgame.`
-        : `Interesting signal from ${params.trialTitle}: ${params.rawScore} exposes a clear leverage point.${topWeakness ? ` Especially: ${topWeakness}.` : ""}`;
+      quote =
+        performanceBand === "strong"
+          ? `A strong showing in ${params.trialTitle} changes the vote math immediately. Everyone who ignores ${params.playerHandle} right now is mispricing the endgame.`
+          : performanceBand === "mixed"
+            ? `Interesting split signal from ${params.trialTitle}: a mixed stretch keeps ${params.playerHandle} readable without letting anyone write them off.${safeWeakness ? ` Especially: ${safeWeakness}.` : ""}`
+            : `Interesting signal from ${params.trialTitle}: a shaky run exposes a clear leverage point.${safeWeakness ? ` Especially: ${safeWeakness}.` : ""}`;
     } else {
       quote =
         idx === 0
-          ? `${params.playerHandle} finished ${params.trialTitle} at ${params.rawScore}. ${bible ? bible.signatureTell : "Every move here leaves a receipt."}`
+          ? `${params.playerHandle} turned in a ${performanceBand} showing in ${params.trialTitle}. ${bible ? bible.signatureTell : "Every move here leaves a receipt."}`
           : `After ${params.trialTitle}, I am recalibrating where ${params.playerHandle} sits in this room.`;
     }
 

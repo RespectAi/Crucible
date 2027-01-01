@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
+import { CastPortrait } from "@/components/cast/CastPortrait";
+import { CastStrip } from "@/components/cast/CastStrip";
 import { requestCastTurn, requestEvaluation } from "@/lib/ai/client";
 import type { CastTurnResponse } from "@/lib/ai/fallback";
 import { studioAudio } from "@/lib/audio";
@@ -13,7 +15,7 @@ import {
   buildWeaknessFromFluency,
   buildWeaknessFromHesitation,
 } from "@/lib/telemetry";
-import type { TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
+import type { CastMember, TelemetryEvent, TrialResult, WeaknessSignal } from "@/lib/types";
 import { TrialShell } from "../TrialShell";
 import type { TrialComponentProps } from "../TrialTypes";
 
@@ -50,6 +52,9 @@ export function EliminationTableTrial({
   const [phase, setPhase] = useState<"briefing" | "active" | "submitting" | "done">("briefing");
   const [remainingSec, setRemainingSec] = useState(300);
   const [messages, setMessages] = useState<TableMessage[]>([]);
+  const [liveCast, setLiveCast] = useState<CastMember[]>(activeCast);
+  const [liveTones, setLiveTones] = useState<Record<string, CastTone>>({});
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [tableNote, setTableNote] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -217,6 +222,9 @@ export function EliminationTableTrial({
     }
 
     setMessages(openingLines);
+    setLiveCast(activeCast);
+    setLiveTones({});
+    setActiveSpeakerId(openingLines[openingLines.length - 1]?.castId ?? null);
     setTableNote("");
     setAccusedId(activeCast[0]?.id ?? "");
     setTurnsSent(0);
@@ -304,6 +312,23 @@ export function EliminationTableTrial({
       }
       for (const [cid, delta] of Object.entries(data.threatDeltas ?? {})) {
         threatDeltasRef.current[cid] = (threatDeltasRef.current[cid] ?? 0) + delta;
+      }
+      setLiveCast(
+        getLiveCastWithDeltas(
+          activeCast,
+          trustDeltasRef.current,
+          threatDeltasRef.current
+        )
+      );
+      if (data.replies.length > 0) {
+        setLiveTones((prev) => {
+          const next = { ...prev };
+          for (const reply of data.replies) {
+            next[reply.castId] = reply.tone;
+          }
+          return next;
+        });
+        setActiveSpeakerId(data.replies[data.replies.length - 1]?.castId ?? null);
       }
       setMessages((prev) => [
         ...prev,
@@ -469,17 +494,11 @@ export function EliminationTableTrial({
         <div className="grid gap-8 lg:grid-cols-12">
           {/* Left: Roundtable Dialogue */}
           <div className="flex flex-col space-y-4 lg:col-span-7">
-            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {activeCast.map((member) => (
-                <div
-                  key={member.id}
-                  className="rounded-lg border border-hairline bg-panel px-3 py-2 text-sm"
-                >
-                  <div className="font-semibold text-ink">{member.name.split(" ")[0]}</div>
-                  <div className="text-xs text-ink-muted">{member.roleTitle}</div>
-                </div>
-              ))}
-            </div>
+            <CastStrip
+              cast={liveCast}
+              tones={liveTones}
+              activeSpeakerId={activeSpeakerId}
+            />
 
             {tableNote ? (
               <div className="text-xs text-ink-muted" title={tableNote}>
@@ -492,28 +511,53 @@ export function EliminationTableTrial({
               aria-live="polite"
               className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
             >
-              {messages.map((line, idx) => (
-                <div
-                  key={idx}
-                  className={`rounded-lg px-3.5 py-2.5 text-sm ${
-                    line.isPlayer
-                      ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
-                      : "mr-4 bg-panel text-ink"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-brass">{line.speaker}</span>
-                    {line.tone ? (
-                      <span
-                        className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
-                      >
-                        {line.tone}
-                      </span>
-                    ) : null}
+              {messages.map((line, idx) => {
+                const speakerMember = line.isPlayer
+                  ? undefined
+                  : (line.castId
+                      ? liveCast.find((c) => c.id === line.castId)
+                      : liveCast.find(
+                          (c) =>
+                            c.name.toLowerCase() === line.speaker.toLowerCase() ||
+                            c.name.split(" ")[0].toLowerCase() === line.speaker.toLowerCase()
+                        ));
+
+                return (
+                  <div
+                    key={idx}
+                    className={`rounded-lg px-3.5 py-2.5 text-sm ${
+                      line.isPlayer
+                        ? "ml-6 border border-brass/50 bg-brass-dim text-ink"
+                        : "mr-4 bg-panel text-ink"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {speakerMember ? (
+                        <CastPortrait
+                          castId={speakerMember.id}
+                          name={speakerMember.name}
+                          initials={speakerMember.initials}
+                          size="xs"
+                          stance={speakerMember.stanceLabel}
+                        />
+                      ) : null}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-brass">{line.speaker}</span>
+                          {line.tone ? (
+                            <span
+                              className={`rounded-md border px-1.5 py-0.5 text-[11px] font-medium capitalize ${TONE_BADGE_STYLES[line.tone]}`}
+                            >
+                              {line.tone}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 text-ink">{line.message}</p>
+                      </div>
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-ink">{line.message}</p>
-                </div>
-              ))}
+                );
+              })}
               {sending ? (
                 <div className="text-sm text-ink-muted">Table is responding...</div>
               ) : null}
@@ -576,9 +620,18 @@ export function EliminationTableTrial({
                         : "border-hairline bg-panel text-ink-muted hover:border-hairline-strong"
                     }`}
                   >
-                    <span>
-                      <strong className="font-semibold text-ink">{member.name}</strong>
-                      <span className="ml-2 text-ink-muted">{member.roleTitle}</span>
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <CastPortrait
+                        castId={member.id}
+                        name={member.name}
+                        initials={member.initials}
+                        size="xs"
+                        stance={member.stanceLabel}
+                      />
+                      <span className="min-w-0">
+                        <strong className="font-semibold text-ink">{member.name}</strong>
+                        <span className="ml-2 text-ink-muted">{member.roleTitle}</span>
+                      </span>
                     </span>
                     <input
                       type="radio"

@@ -27,6 +27,18 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function studentTCritical90(df: number): number {
+  if (df <= 4) return 2.132;
+  if (df === 5) return 2.015;
+  if (df === 6) return 1.943;
+  if (df === 7) return 1.895;
+  if (df === 8) return 1.86;
+  if (df === 9) return 1.833;
+  if (df <= 14) return 1.812;
+  if (df <= 19) return 1.753;
+  return 1.711;
+}
+
 function computeDomainStat(
   domain: SkillDomain,
   observations: TimedObservation[]
@@ -73,8 +85,23 @@ function computeDomainStat(
     sorted.length >= 2
       ? Number(Math.max(1.5, stdDev / Math.sqrt(sorted.length)).toFixed(1))
       : 6.5;
-  const ciLow = clamp(Math.round(weightedMean - 1.645 * sem), 5, 99);
-  const ciHigh = clamp(Math.round(weightedMean + 1.645 * sem), 5, 99);
+
+  let rawLow: number;
+  let rawHigh: number;
+  if (sorted.length >= 5) {
+    const tCrit = studentTCritical90(sorted.length - 1);
+    rawLow = clamp(Math.round(weightedMean - tCrit * sem), 5, 99);
+    rawHigh = clamp(Math.round(weightedMean + tCrit * sem), 5, 99);
+  } else if (sorted.length >= 2) {
+    const scores = sorted.map((s) => s.score);
+    rawLow = clamp(Math.round(Math.min(...scores)), 5, 99);
+    rawHigh = clamp(Math.round(Math.max(...scores)), 5, 99);
+  } else {
+    rawLow = clamp(Math.round(weightedMean - 1.645 * sem), 5, 99);
+    rawHigh = clamp(Math.round(weightedMean + 1.645 * sem), 5, 99);
+  }
+  const ciLow = Math.min(rawLow, weightedMean);
+  const ciHigh = Math.max(rawHigh, weightedMean);
 
   let stabilityLabel: DomainLongitudinalStat["stabilityLabel"] = "Single run";
   if (sorted.length >= 2) {

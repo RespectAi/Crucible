@@ -347,6 +347,7 @@ export interface StrengthDossier {
   executiveSummary: string;
   aiCoachingNote?: string;
   trialResults: TrialResult[];
+  castSnapshot?: CastMember[];
   forensics?: ForensicReport;
   challengerMeta?: ChallengerMeta;
 }

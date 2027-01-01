@@ -91,6 +91,9 @@ export async function POST(request: Request) {
       cast: body.cast,
     });
 
+  const performanceBand: "strong" | "mixed" | "shaky" =
+    body.rawScore >= 76 ? "strong" : body.rawScore >= 55 ? "mixed" : "shaky";
+
   try {
     const castContext = body.cast
       .map((c) => {
@@ -103,13 +106,14 @@ export async function POST(request: Request) {
 Generate exactly 2 punchy, broadcast-ready 1-2 sentence diary-room confessionals from two different castmates reacting privately to the trial the contestant just finished.
 Rules:
 1. Honor each castmate's speech cadence, signature tell, trust/threat stance, and memoryNotes.
-2. React directly to the contestant's real score, highlights, and any cracks or weakness notes from this trial.
-3. Keep stance to 1-2 words (e.g., "Warming", "Locked in", "Guarded", "Watchful").
-4. Never use em-dashes.`;
+2. React directly to the contestant's qualitative performance band, highlights, and any cracks or weakness notes from this trial.
+3. NEVER cite numerical scores or percentages. Psychometric scores remain strictly locked until the season ends.
+4. Keep stance to 1-2 words (e.g., "Warming", "Locked in", "Guarded", "Watchful").
+5. Never use em-dashes.`;
 
     const prompt = `Contestant: ${body.playerHandle}
 Completed Trial: ${body.trialTitle} (${body.trialId})
-Score: ${body.rawScore}/100
+Performance Band: ${performanceBand}
 Highlights: ${body.highlights.join(" | ") || "Completed trial"}
 Weakness Notes: ${body.weaknessNotes.join(" | ") || "None flagged"}
 
