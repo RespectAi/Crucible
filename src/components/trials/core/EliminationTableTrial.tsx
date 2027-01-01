@@ -360,6 +360,71 @@ export function EliminationTableTrial({
 
     const snap = latestStateRef.current;
     const readCorrectly = snap.accusedId === realSaboteur.id;
+    const silentDisengagement = snap.turnsSent === 0 && !snap.closingPitch.trim();
+
+    if (silentDisengagement) {
+      const rawScore = readCorrectly ? 22 : 12;
+      const weaknesses: WeaknessSignal[] = [
+        {
+          id: "afk_disengagement",
+          domain: "social",
+          title: "Silent table disengagement",
+          severity: "high",
+          evidence:
+            "Let the elimination vote close without questioning the table or defending your position.",
+          trialId: "elimination-table",
+        },
+      ];
+      if (!readCorrectly) {
+        const named = activeCast.find((c) => c.id === snap.accusedId)?.name ?? "the wrong ally";
+        weaknesses.push({
+          id: "social_misread",
+          domain: "social",
+          title: "Misread hidden table motives",
+          severity: "high",
+          evidence: `Targeted ${named} while ${realSaboteur.name} was quietly orchestrating the vote against you.`,
+          trialId: "elimination-table",
+        });
+      }
+
+      const result: TrialResult = {
+        trialId: "elimination-table",
+        mode,
+        seed,
+        startedAt: startedAtRef.current,
+        completedAt: Date.now(),
+        primaryDomain: "social",
+        rawScore,
+        subMetrics: {
+          readCorrectly: readCorrectly ? 100 : 0,
+          pitchScore: 10,
+          turnsTaken: 0,
+        },
+        domainContributions: {
+          social: rawScore,
+          leadership: 14,
+        },
+        telemetry: telemetryRef.current,
+        weaknessSignals: weaknesses,
+        memoryEvents: [
+          {
+            trialId: "elimination-table",
+            summary:
+              "Stayed completely silent through The Elimination Table before the vote closed.",
+            sentiment: "negative",
+          },
+        ],
+        castTrustDeltas: trustDeltasRef.current,
+        castThreatDeltas: threatDeltasRef.current,
+        highlights: ["Submitted no roundtable defense before the vote closed."],
+        aiSource: "procedural",
+      };
+
+      setPhase("done");
+      onComplete(result);
+      return;
+    }
+
     const fullDialogue = [
       ...snap.messages.filter((m) => m.isPlayer).map((m) => m.message),
       snap.closingPitch.trim(),
@@ -666,14 +731,27 @@ export function EliminationTableTrial({
               />
             </div>
 
-            <button
-              type="button"
-              onClick={() => void submitFinalVote()}
-              disabled={phase !== "active" || sending}
-              className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
-            >
-              {phase === "submitting" ? "Tallying table votes..." : "Cast verdict & close table"}
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => void submitFinalVote()}
+                disabled={
+                  phase !== "active" ||
+                  sending ||
+                  (turnsSent < 1 && closingPitch.trim().length < 12)
+                }
+                className="inline-flex w-full items-center justify-center rounded-xl bg-brass px-5 py-3 text-base font-semibold text-obsidian transition-colors duration-150 hover:bg-brass-bright disabled:opacity-50"
+              >
+                {phase === "submitting" ? "Tallying table votes..." : "Cast verdict & close table"}
+              </button>
+              {phase === "active" &&
+              turnsSent < 1 &&
+              closingPitch.trim().length < 12 ? (
+                <p className="text-center text-xs text-ink-muted">
+                  Send at least one roundtable message or write a closing pitch before casting your verdict.
+                </p>
+              ) : null}
+            </div>
           </div>
         </div>
       )}

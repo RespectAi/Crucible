@@ -59,10 +59,13 @@ function extractHttpStatus(error: unknown): number | null {
       if (/API_KEY_INVALID|INVALID_ARGUMENT/i.test(msg)) return 400;
       if (/UNAUTHENTICATED/i.test(msg)) return 401;
       if (/PERMISSION_DENIED/i.test(msg)) return 403;
+      if (/NOT_FOUND/i.test(msg)) return 404;
       if (/RESOURCE_EXHAUSTED|RATE_LIMIT/i.test(msg)) return 429;
+      if (/INTERNAL/i.test(msg)) return 500;
       if (/UNAVAILABLE|OVERLOADED/i.test(msg)) return 503;
+      if (/DEADLINE_EXCEEDED/i.test(msg)) return 504;
 
-      const statusMatch = msg.match(/\b(400|401|403|429|503)\b/);
+      const statusMatch = msg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
       if (statusMatch) {
         return Number(statusMatch[1]);
       }
@@ -126,7 +129,7 @@ async function callSingleModel<T>(
       config: {
         systemInstruction,
         responseMimeType: "application/json",
-        responseJsonSchema: schema,
+        responseSchema: schema,
         abortSignal: controller.signal,
       },
     });
@@ -202,7 +205,7 @@ export async function generateStructuredWithFailover<T>(params: {
         error instanceof Error &&
         (error.name === "AbortError" || /abort|timeout|timed out/i.test(error.message));
 
-      if (status === 429 || status === 503 || isTimeout) {
+      if (status === 404 || status === 429 || (status !== null && status >= 500) || isTimeout) {
         recordTransientError(model);
       }
 

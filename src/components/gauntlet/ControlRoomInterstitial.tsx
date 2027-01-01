@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight } from "lucide-react";
 import { CastPortrait } from "@/components/cast/CastPortrait";
+import { scrubNumericScoreText } from "@/lib/ai/antiCheese";
 import { requestConfessional } from "@/lib/ai/client";
 import type { ConfessionalResponse } from "@/lib/ai/fallback";
 import { getTrialDefinition } from "@/lib/trials/registry";
@@ -106,7 +107,7 @@ export function ControlRoomInterstitial({
   }, [lastResult, completedTrialTitle, contestantHandle, cast]);
 
   const sealedRecord =
-    lastResult.memoryEvents[0]?.summary ??
+    scrubNumericScoreText(lastResult.memoryEvents[0]?.summary ?? "") ||
     "Behavioral telemetry sealed for post-season synthesis.";
 
   const upcomingActNumber = completedTrialIndex + 2;

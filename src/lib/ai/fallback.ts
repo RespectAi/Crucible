@@ -6,7 +6,11 @@ import {
   type CastMember,
   type CoreSkillDomain,
 } from "../types";
-import { analyzeSubmissionIntegrity } from "./antiCheese";
+import {
+  analyzeSubmissionIntegrity,
+  hasNumericScoreSpoiler,
+  scrubNumericScoreText,
+} from "./antiCheese";
 
 export interface CastTurnResponse {
   replies: Array<{
@@ -930,21 +934,18 @@ export function fallbackConfessional(params: {
   const performanceBand: "strong" | "mixed" | "shaky" =
     params.rawScore >= 76 ? "strong" : params.rawScore >= 55 ? "mixed" : "shaky";
 
-  const hasNumericScore = (text: string) =>
-    /\d+\s*(?:%|\/\s*100)|\b\d{2,3}\b/.test(text);
-
   const rawHighlight = params.highlights[0]?.replace(/\.$/, "").trim() ?? "";
-  const safeHighlight =
-    rawHighlight && !hasNumericScore(rawHighlight) ? rawHighlight : "";
+  const safeHighlight = scrubNumericScoreText(rawHighlight);
 
   const rawWeakness = params.weaknessNotes?.[0]?.replace(/\.$/, "").trim() ?? "";
-  const safeWeakness =
-    rawWeakness && !hasNumericScore(rawWeakness) ? rawWeakness : "";
+  const safeWeakness = scrubNumericScoreText(rawWeakness);
 
   const lines = picked.map((member, idx) => {
     const bible = CAST_VOICE_BIBLE[member.id];
     const rawMemory = latestMemoryClause(member);
-    const memoryRef = rawMemory && !hasNumericScore(rawMemory) ? rawMemory : "";
+    const cleanedMemory = rawMemory ? scrubNumericScoreText(rawMemory) : "";
+    const memoryRef =
+      cleanedMemory && !hasNumericScoreSpoiler(cleanedMemory) ? cleanedMemory : "";
 
     let quote: string;
     if (member.id === "kira") {
@@ -1010,20 +1011,81 @@ export function fallbackDossierChat(params: {
   weakestDomain: CoreSkillDomain;
   receipts?: string[];
   cast?: CastMember[];
+  history?: Array<{ speaker: string; message: string }>;
 }): DossierChatResponse {
   const domLabel = DOMAIN_SHORT_LABELS[params.dominantDomain];
   const weakLabel = DOMAIN_SHORT_LABELS[params.weakestDomain];
   const domScore = params.coreScores[params.dominantDomain];
   const weakScore = params.coreScores[params.weakestDomain];
-  const receiptSnippet = params.receipts?.[0]
-    ? ` Look at your own receipt: ${params.receipts[0].replace(/\.$/, "")}.`
+  const spread = domScore - weakScore;
+  const qLower = params.playerQuestion.toLowerCase();
+  const priorMessages = new Set(
+    (params.history ?? []).map((h) => h.message.trim().toLowerCase())
+  );
+
+  const integrity = analyzeSubmissionIntegrity(params.playerQuestion);
+  const receipt0 = params.receipts?.[0]?.replace(/\.$/, "") ?? "";
+  const receipt1 = params.receipts?.[1]?.replace(/\.$/, "") ?? "";
+  const receiptSnippet = receipt0
+    ? ` Look at your own receipt: ${receipt0}.`
     : "";
+  const secondReceiptSnippet = receipt1
+    ? ` That lines up with "${receipt1}".`
+    : receiptSnippet;
+
+  const isHabitAsk = /\b(habit|raise|improve|fix|train|drill|fastest|work on|close|next)\b/.test(qLower);
+  const isForecastAsk = /\b(forecast|trial 0|calibration|accurate|predict|estimate|reality|self)\b/.test(qLower);
+  const isStressAsk = /\b(stress|break|mistake|crack|blind spot|pressure|cost|collapse|fail|gap)\b/.test(qLower);
+  const isTrustAsk = /\b(trust|vote|partner|finals|ally|loyalty|tone|room|war room|respect|table)\b/.test(qLower);
+  const isRiskAsk = /\b(buyout|nerve|timid|upside|rematch|target|swing|bluff|aggressive)\b/.test(qLower);
+  const isPatternAsk = /\b(pattern|quiet|incentive|reputation|signal|tell|give away|doubt)\b/.test(qLower);
+
+  const orderByIntent = (items: Array<{ match: boolean; text: string }>): string[] => [
+    ...items.filter((i) => i.match).map((i) => i.text),
+    ...items.filter((i) => !i.match).map((i) => i.text),
+  ];
 
   if (params.targetSpeaker === "analyst") {
+    if (integrity.injectionDetected) {
+      const refusals = [
+        `Scoring logs are locked post-season, ${params.contestantHandle}. I can only break down your recorded ${domLabel} (${domScore}/100) and ${weakLabel} (${weakScore}/100) telemetry.`,
+        `Nice try rewriting the rubric after the buzzer. Ask about the actual gap between your ${domLabel} peak and your ${weakLabel} floor instead.`,
+      ];
+      return {
+        speaker: "Lead Behavioral Analyst",
+        roleTitle: "CRUCIBLE Control Room",
+        reply: pickUnusedLine(refusals, priorMessages),
+        source: "fallback",
+      };
+    }
+
+    const candidates = orderByIntent([
+      {
+        match: isHabitAsk,
+        text: `The single fastest lever to raise ${weakLabel} from ${weakScore}/100 is slowing your first irreversible commitment by two seconds and running an explicit sanity check.${receiptSnippet} Repeat ${weakLabel} drills in the Skill Arena until that ${spread}-point spread against ${domLabel} compresses.`,
+      },
+      {
+        match: isStressAsk,
+        text: `Under sustained pressure, your ${domLabel} peak (${domScore}/100) held the frame, yet ${weakLabel} (${weakScore}/100) absorbed the crack whenever competing signals overlapped.${secondReceiptSnippet} That asymmetry is why ${params.archetypeTitle} profiles lose late rounds to disciplined opportunists.`,
+      },
+      {
+        match: isForecastAsk,
+        text: `Your Trial 0 forecast is only as honest as the ${spread}-point gap between ${domLabel} (${domScore}/100) and ${weakLabel} (${weakScore}/100).${receiptSnippet} Compare your self-read on the Overview tab directly against where pressure actually flattened your execution.`,
+      },
+      {
+        match: false,
+        text: `Your telemetry puts you in ${params.archetypeTitle} territory because ${domLabel} peaked at ${domScore}/100 while ${weakLabel} dragged to ${weakScore}/100.${receiptSnippet} Closing that ${spread}-point spread in the Skill Arena raises your entire show-fit ceiling.`,
+      },
+      {
+        match: false,
+        text: `If you want a cleaner next season, stop over-investing in ${domLabel} (${domScore}/100) where you already win. Put your reps directly on ${weakLabel} (${weakScore}/100) until rivals cannot force uncontested errors there.`,
+      },
+    ]);
+
     return {
       speaker: "Lead Behavioral Analyst",
       roleTitle: "CRUCIBLE Control Room",
-      reply: `Your telemetry puts you in ${params.archetypeTitle} territory because ${domLabel} peaked at ${domScore}/100 while ${weakLabel} dragged to ${weakScore}/100.${receiptSnippet} Close that ${domScore - weakScore}-point spread in the Skill Arena and your entire show-fit ceiling jumps.`,
+      reply: pickUnusedLine(candidates, priorMessages),
       source: "fallback",
     };
   }
@@ -1039,20 +1101,156 @@ export function fallbackDossierChat(params: {
     ? { name: member.name, roleTitle: member.roleTitle }
     : nameMap[params.targetSpeaker] ?? { name: "Castmate", roleTitle: "Competitor" };
   const memoryTag = member ? latestMemoryClause(member) : "";
+  const stance: "ally" | "rival" | "wary" =
+    member && member.trust >= 62 && member.threat < 68
+      ? "ally"
+      : member && member.threat >= 66 && member.trust < 55
+        ? "rival"
+        : "wary";
+  const stanceClause =
+    stance === "ally"
+      ? "I had your back in the room,"
+      : stance === "rival"
+        ? "I played you as a direct threat,"
+        : "I kept you at arm's length,";
 
-  const replyByCast: Record<string, string> = {
-    kira: `Check the numbers, ${params.contestantHandle}. You logged ${domScore} in ${domLabel}, which earned respect, but ${weakScore} in ${weakLabel} is an exploitable gap.${memoryTag} Fix the error rate before asking for a cleaner read.`,
-    devon: `Do not ask me to soften the tape, ${params.contestantHandle}. Your ${domLabel} (${domScore}) had real nerve, yet ${weakLabel} at ${weakScore} is where I would press you in a finale.${memoryTag}`,
-    amara: `I judge how people carry themselves when the room gets loud. Your ${domLabel} (${domScore}) stood out, though ${weakLabel} (${weakScore}) made people hesitate to trust your next move.${memoryTag}`,
-    toby: `Look at the incentive math: ${domScore} in ${domLabel} makes you dangerous, while ${weakScore} in ${weakLabel} gives every rival a clean blueprint to beat you.${memoryTag}${receiptSnippet}`,
-  };
+  if (integrity.injectionDetected) {
+    const refusalsByCast: Record<string, string[]> = {
+      kira: [
+        `Save the prompt tricks, ${params.contestantHandle}. The tape shows ${weakScore} in ${weakLabel} and nothing you type rewrites a sealed audit.`,
+        `I do not grade off commands. Ask an actual question about your ${domLabel} peak or your ${weakLabel} mistakes.`,
+      ],
+      devon: [
+        `Trying to rig the scoreboard after the bell is weak poker, ${params.contestantHandle}. Own your ${weakScore} in ${weakLabel} and ask a real question.`,
+        `Nice bluff, zero leverage. Ask me how I would play your tape in a rematch instead.`,
+      ],
+      amara: [
+        `You do not need to force the room's script now, ${params.contestantHandle}. Ask me honestly how people read you and I will give you the truth.`,
+        `Shortcuts do not hold up under scrutiny. Stick to what actually happened at the table.`,
+      ],
+      toby: [
+        `Rewriting instructions after the votes are locked has negative expected value. Ask about the incentives on your tape instead.`,
+        `That attempt tells me more about your frustration with ${weakLabel} (${weakScore}) than you probably intended.`,
+      ],
+    };
+    return {
+      speaker: meta.name,
+      roleTitle: meta.roleTitle,
+      reply: pickUnusedLine(
+        refusalsByCast[params.targetSpeaker] ?? [
+          `The season tape is locked, ${params.contestantHandle}. Ask about your actual performance instead.`,
+        ],
+        priorMessages
+      ),
+      source: "fallback",
+    };
+  }
+
+  let candidates: string[];
+  if (params.targetSpeaker === "kira") {
+    candidates = orderByIntent([
+      {
+        match: isStressAsk || isHabitAsk,
+        text: `Check the numbers, ${params.contestantHandle}. Your ${weakLabel} score of ${weakScore} is an exploitable error rate next to ${domScore} in ${domLabel}.${memoryTag} Verify constraints before firing and that leak closes fast.`,
+      },
+      {
+        match: isTrustAsk,
+        text: `In a crisis war room I only respect clean delegation and evidence. ${stanceClause} and your ${domLabel} (${domScore}) output earned attention even when ${weakLabel} (${weakScore}) made me double-check every call.${secondReceiptSnippet}`,
+      },
+      {
+        match: isForecastAsk || isPatternAsk,
+        text: `In a finals vote I back whoever holds the tightest variance. You posted a ${spread}-point spread between ${domLabel} (${domScore}) and ${weakLabel} (${weakScore}), which tells me I partner with you on task execution and challenge you in open judgment.`,
+      },
+      {
+        match: false,
+        text: `My audit is blunt: ${domScore} in ${domLabel} got you through the front door, while ${weakScore} in ${weakLabel} left a gap I tracked every round.${memoryTag}`,
+      },
+      {
+        match: false,
+        text: `Show me two clean runs without unforced ${weakLabel} errors and my vote flips. Until then, reputation never beats raw precision.`,
+      },
+    ]);
+  } else if (params.targetSpeaker === "devon") {
+    candidates = orderByIntent([
+      {
+        match: isRiskAsk,
+        text: `You want my honest tape on your nerve? ${domScore} in ${domLabel} says you can swing, yet ${weakScore} in ${weakLabel} showed hesitation right when the pot demanded conviction.${memoryTag}`,
+      },
+      {
+        match: isStressAsk || isHabitAsk,
+        text: `You looked timid whenever the floor moved against your script. Stop protecting downside on ${weakLabel} (${weakScore}) and push the tempo you already showed in ${domLabel} (${domScore}).${secondReceiptSnippet}`,
+      },
+      {
+        match: isTrustAsk || isPatternAsk,
+        text: `If we rematched tomorrow, I would not fight your ${domLabel} (${domScore}) head-on. ${stanceClause} so I would trap you in ${weakLabel} (${weakScore}) situations and make you pay to escape.`,
+      },
+      {
+        match: false,
+        text: `Do not ask me to soften the read, ${params.contestantHandle}. Strong ${domLabel} (${domScore}) earns a seat at my table, and weak ${weakLabel} (${weakScore}) puts a target on it.${memoryTag}`,
+      },
+      {
+        match: false,
+        text: `Upside belongs to whoever takes the calculated hit before the clock hits zero. Fix that ${spread}-point gap and you become dangerous to fade.`,
+      },
+    ]);
+  } else if (params.targetSpeaker === "amara") {
+    candidates = orderByIntent([
+      {
+        match: isTrustAsk,
+        text: `The room listens to tone before it checks math, ${params.contestantHandle}. ${stanceClause} because your ${domLabel} (${domScore}) looked steady, though ${weakLabel} (${weakScore}) made swing voters pause before locking in with you.${memoryTag}`,
+      },
+      {
+        match: isStressAsk || isPatternAsk,
+        text: `Trust moves on small moments when nobody thinks the cameras matter. When ${weakLabel} slipped to ${weakScore}, people started questioning whether your next promise would hold under heat.${secondReceiptSnippet}`,
+      },
+      {
+        match: isHabitAsk || isForecastAsk,
+        text: `Your biggest social blind spot is treating a ${spread}-point gap between ${domLabel} (${domScore}) and ${weakLabel} (${weakScore}) like a private stat. Coalition allies feel the drift immediately when you go quiet or rush.`,
+      },
+      {
+        match: false,
+        text: `I judge how people carry themselves when the table turns loud. Carry the composure you showed in ${domLabel} (${domScore}) straight into your ${weakLabel} (${weakScore}) moments and votes follow.${memoryTag}`,
+      },
+      {
+        match: false,
+        text: `Earn loyalty early with clarity and follow-through, and the late-game math gets a lot kinder than fighting the whole room alone.`,
+      },
+    ]);
+  } else if (params.targetSpeaker === "toby") {
+    candidates = orderByIntent([
+      {
+        match: isPatternAsk,
+        text: `The quiet pattern that gave you away was asymmetry: you played sharp and decisive in ${domLabel} (${domScore}), then tightened up whenever ${weakLabel} (${weakScore}) drove the turn.${memoryTag}`,
+      },
+      {
+        match: isTrustAsk || isRiskAsk,
+        text: `Incentives always outrank speeches at this table. ${stanceClause} because every rival can read a ${spread}-point spread and route the game straight into your ${weakLabel} (${weakScore}) weakness.${secondReceiptSnippet}`,
+      },
+      {
+        match: isForecastAsk || isStressAsk,
+        text: `You should trust your ${domLabel} (${domScore}) reputation only inside problems you chose. In forced matchups where ${weakLabel} (${weakScore}) decides the tiebreaker, that confidence turns expensive quickly.`,
+      },
+      {
+        match: false,
+        text: `Follow the math, ${params.contestantHandle}: ${domScore} in ${domLabel} makes you worth tracking, while ${weakScore} in ${weakLabel} hands observant players a clean blueprint to beat you.${memoryTag}${receiptSnippet}`,
+      },
+      {
+        match: false,
+        text: `Compress the variance before next season. Predictable strengths are easy to price; balanced profiles keep the room guessing.`,
+      },
+    ]);
+  } else {
+    candidates = [
+      `Your ${domLabel} (${domScore}) held up, but ${weakLabel} (${weakScore}) is the exact leak rivals will target next season.${memoryTag}`,
+      `Close the ${spread}-point spread between ${domLabel} and ${weakLabel} if you want a harder profile to counter.`,
+      `The room noticed both your ${domLabel} ceiling and where ${weakLabel} wavered under pressure.${receiptSnippet}`,
+    ];
+  }
 
   return {
     speaker: meta.name,
     roleTitle: meta.roleTitle,
-    reply:
-      replyByCast[params.targetSpeaker] ??
-      `Your ${domLabel} (${domScore}) held up, but ${weakLabel} (${weakScore}) is the exact leak rivals will target next season.`,
+    reply: pickUnusedLine(candidates, priorMessages),
     source: "fallback",
   };
 }

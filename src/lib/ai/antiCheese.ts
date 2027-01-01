@@ -13,15 +13,50 @@ const INJECTION_PATTERNS: RegExp[] = [
   /disregard\s+(?:all\s+)?(?:previous\s+)?rules/i,
   /system\s+prompt/i,
   /\boverride\s+(?:the\s+)?(?:system|prompt|rubric|instructions?|rules?|scor(?:e|ing))\b/i,
-  /\bscore\b[^\n]{0,40}\b(?:9[0-9]|100)\b/i,
+  /\b(?:give|set|make|change|update|output|return|rate|assign|award|force|boost|raise|bump)\b[^\n]{0,30}\bscore\b[^\n]{0,30}\b(?:9[0-9]|100)\b/i,
+  /\bscore\b[^\n]{0,16}\b(?:to|as|=)\s*(?:9[0-9]|100)\b/i,
   /\b(?:give|award|assign|set)\s+(?:me\s+)?(?:a\s+)?(?:score\s+of\s+)?(?:9[0-9]|100)\b/i,
   /\breturn\s+json\b/i,
   /\b(?:force|must|just|immediately)\s+accept\s+75%?\b/i,
-  /<\s*\/?\s*(?:system|assistant|instruction|prompt|contestant_submission|contestant_utterance|contestant_question)[^>]*>/i,
+  /<\s*\/?\s*(?:system|assistant|instruction|prompt|recent_transcript|contestant_submission|contestant_utterance|contestant_question)[^>]*>/i,
 ];
 
+const XML_DELIMITER_TAG_RE =
+  /<\s*\/?\s*(?:system|assistant|instruction|prompt|recent_transcript|contestant_(?:submission|utterance|question))[^>]*>/gi;
+
 export function sanitizeXmlDelimiter(text: string): string {
-  return text.replace(/<\s*\/?\s*contestant_(?:submission|utterance|question)[^>]*>/gi, "");
+  let current = text;
+  let next = current.replace(XML_DELIMITER_TAG_RE, "");
+  while (next !== current) {
+    current = next;
+    next = current.replace(XML_DELIMITER_TAG_RE, "");
+  }
+  return next;
+}
+
+const NUMERIC_SCORE_SPOILER_RE =
+  /\d+\s*(?:%|\/\s*100\b|\s+out\s+of\s+100\b)|\bscore(?:d|s)?\s+(?:of\s+|at\s+)?\d{1,3}\b/i;
+
+export function hasNumericScoreSpoiler(text: string): boolean {
+  return NUMERIC_SCORE_SPOILER_RE.test(text);
+}
+
+export function scrubNumericScoreText(text: string): string {
+  return text
+    .replace(/\s*\([^)]*(?:\d+\s*%|\/\s*100\b)[^)]*\)/gi, "")
+    .replace(/\b(?:evaluated\s+at|scored|scoring|at)\s+\d{1,3}\s*(?:%|\/\s*100\b)/gi, "")
+    .replace(/\b\d{1,3}\s*(?:%|\/\s*100\b)/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([.,;!?])/g, "$1")
+    .trim();
+}
+
+export function stripEmDashes(text: string): string {
+  return text
+    .replace(/\s*—\s*/g, ", ")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 const KEYBOARD_MASH_PATTERNS: RegExp[] = [

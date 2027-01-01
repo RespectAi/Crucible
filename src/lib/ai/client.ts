@@ -256,6 +256,7 @@ export function requestDossierChat(
         weakestDomain: params.weakestDomain,
         receipts: params.receipts,
         cast: params.cast,
+        history: params.history,
       })
   );
 }

@@ -235,7 +235,7 @@ export function DossierDebriefRoom({ dossier }: DossierDebriefRoomProps) {
             },
           ],
         }));
-        if (!result.degraded) {
+        if (!result.degraded || result.degradedReason === "server_fallback") {
           setExchangesUsed((prev) => prev + 1);
         }
         studioAudio.play("comms");

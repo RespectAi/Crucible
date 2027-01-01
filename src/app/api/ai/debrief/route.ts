@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { Type, type Schema } from "@google/genai";
 import { CAST_VOICE_BIBLE } from "@/lib/cast";
+import { stripEmDashes } from "@/lib/ai/antiCheese";
 import { fallbackDebrief, type DebriefResponse } from "@/lib/ai/fallback";
 import { generateStructuredWithFailover } from "@/lib/ai/gemini";
 import { checkRateLimit, extractClientIp } from "@/lib/ai/rateLimit";
@@ -154,8 +155,28 @@ Return JSON matching the schema.`;
     });
 
     if (aiResult) {
+      const normalizedCastDebrief = aiResult.data.castDebrief.map((entry) => {
+        const idLower = entry.castId.toLowerCase();
+        const nameLower = entry.name.toLowerCase();
+        const matched =
+          body.cast.find((c) => c.id.toLowerCase() === idLower) ??
+          body.cast.find((c) => c.name.toLowerCase() === nameLower) ??
+          body.cast.find(
+            (c) => c.name.split(" ")[0].toLowerCase() === nameLower
+          );
+        return {
+          ...entry,
+          castId: matched?.id ?? entry.castId,
+          name: matched?.name ?? entry.name,
+          roleTitle: matched?.roleTitle ?? entry.roleTitle,
+          quote: stripEmDashes(entry.quote),
+        };
+      });
+
       return NextResponse.json({
-        ...aiResult.data,
+        executiveSummary: stripEmDashes(aiResult.data.executiveSummary),
+        aiCoachingNote: stripEmDashes(aiResult.data.aiCoachingNote),
+        castDebrief: normalizedCastDebrief,
         source: "ai",
         modelUsed: aiResult.modelUsed,
       } satisfies DebriefResponse);

@@ -59,7 +59,55 @@ export function ImpossibleConstraintsTrial({
     setPhase("submitting");
     studioAudio.play("verdict");
 
-    const text = solutionRef.current.trim() || "No plan submitted before timer expired.";
+    const rawText = solutionRef.current.trim();
+    if (!rawText) {
+      const result: TrialResult = {
+        trialId: "impossible-constraints",
+        mode,
+        seed,
+        startedAt: startedAtRef.current,
+        completedAt: Date.now(),
+        primaryDomain: "creativity",
+        rawScore: 12,
+        subMetrics: {
+          originality: 10,
+          feasibility: 10,
+          constraintLeverage: 10,
+        },
+        domainContributions: {
+          creativity: 12,
+          adaptability: 14,
+          logic: 12,
+        },
+        telemetry: telemetryRef.current,
+        weaknessSignals: [
+          {
+            id: "afk_disengagement",
+            domain: "creativity",
+            title: "No execution plan submitted",
+            severity: "high",
+            evidence:
+              "Timer expired without submitting a constrained execution plan.",
+            trialId: "impossible-constraints",
+          },
+        ],
+        memoryEvents: [
+          {
+            trialId: "impossible-constraints",
+            summary: `Ran out of time before submitting a plan during ${brief.title}.`,
+            sentiment: "negative",
+          },
+        ],
+        highlights: ["Timer expired with no execution plan submitted."],
+        aiSource: "procedural",
+      };
+
+      setPhase("done");
+      onComplete(result);
+      return;
+    }
+
+    const text = rawText;
     const submittedWordCount = text.split(/\s+/).filter(Boolean).length;
     telemetryRef.current.push({
       type: "creativity_submission",
@@ -135,8 +183,8 @@ export function ImpossibleConstraintsTrial({
           trialId: "impossible-constraints",
           summary:
             rawScore >= 72
-              ? `Engineered an inventive plan under tight constraints during ${brief.title} (${rawScore}/100), signaling sharp improvisation to the cast.`
-              : `Left key constraints under-used during ${brief.title} (${rawScore}/100), raising questions about execution under unusual pressure.`,
+              ? `Engineered an inventive plan under tight constraints during ${brief.title}, signaling sharp improvisation to the cast.`
+              : `Left key constraints under-used during ${brief.title}, raising questions about execution under unusual pressure.`,
           sentiment: rawScore >= 72 ? "positive" : "negative",
         },
       ],
