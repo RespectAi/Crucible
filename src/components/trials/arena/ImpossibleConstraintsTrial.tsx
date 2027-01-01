@@ -57,7 +57,7 @@ export function ImpossibleConstraintsTrial({
     if (submittingRef.current) return;
     submittingRef.current = true;
     setPhase("submitting");
-    studioAudio.play("confirm");
+    studioAudio.play("verdict");
 
     const text = solutionRef.current.trim() || "No plan submitted before timer expired.";
     const submittedWordCount = text.split(/\s+/).filter(Boolean).length;
@@ -157,6 +157,7 @@ export function ImpossibleConstraintsTrial({
       subtitle="Engineer a practical, inventive solution that actively exploits every bizarre constraint."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 7 of 8" : "Skill Arena · Creativity")}
       timeRemainingSec={phase === "active" ? remainingSec : brief.timeLimitSec}
+      totalTimeSec={brief.timeLimitSec}
       inRedZone={phase === "active" && remainingSec <= 45}
       progressLabel="Rubric evaluated"
     >

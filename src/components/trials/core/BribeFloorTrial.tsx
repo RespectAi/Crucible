@@ -410,6 +410,7 @@ export function BribeFloorTrial({ seed, mode, stepLabel, onComplete }: TrialComp
       subtitle="Calculate odds, avoid traps, and decide whether personal buyouts outweigh cast trust."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 4 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : (rounds[0]?.timeLimitSec ?? 12)}
+      totalTimeSec={currentRound?.timeLimitSec ?? 12}
       inRedZone={phase === "active" && remainingSec <= 4}
       progressLabel={
         phase === "active"
@@ -436,7 +437,11 @@ export function BribeFloorTrial({ seed, mode, stepLabel, onComplete }: TrialComp
       ) : currentRound ? (
         <div className="space-y-6">
           {lastOutcome ? (
-            <div className="rounded-xl border border-hairline-strong bg-panel px-4 py-3 text-sm text-ink">
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-hairline-strong bg-panel px-4 py-3 text-sm text-ink"
+            >
               {lastOutcome}
             </div>
           ) : null}
@@ -448,16 +453,16 @@ export function BribeFloorTrial({ seed, mode, stepLabel, onComplete }: TrialComp
               </h2>
               <p className="mt-1 text-base text-ink-muted">{currentRound.contextLine}</p>
             </div>
-            <div className="flex gap-6 tabular-nums">
-              <div>
-                <div className="text-sm text-ink-muted">Personal bank</div>
-                <div className="font-display text-xl font-semibold text-brass">
+            <div className="grid shrink-0 grid-cols-2 divide-x divide-hairline rounded-xl border border-hairline-strong bg-panel tabular-nums">
+              <div className="px-4 py-2.5">
+                <div className="text-xs font-medium text-ink-muted">Personal bank</div>
+                <div className="mt-0.5 font-display text-xl font-semibold text-brass">
                   {personalPoints} pts
                 </div>
               </div>
-              <div>
-                <div className="text-sm text-ink-muted">Shared cast pot</div>
-                <div className="font-display text-xl font-semibold text-ink">
+              <div className="px-4 py-2.5">
+                <div className="text-xs font-medium text-ink-muted">Shared cast pot</div>
+                <div className="mt-0.5 font-display text-xl font-semibold text-ink">
                   {teamPot} pts
                 </div>
               </div>
@@ -483,7 +488,18 @@ export function BribeFloorTrial({ seed, mode, stepLabel, onComplete }: TrialComp
                       : "border-hairline-strong bg-panel hover:border-brass"
                 }`}
               >
-                <div className="font-display text-lg font-semibold text-ink">{opt.label}</div>
+                <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                  <div className="font-display text-lg font-semibold text-ink">{opt.label}</div>
+                  {opt.isBribe ? (
+                    <span className="rounded-md border border-redzone/40 bg-redzone-dim px-2 py-0.5 text-xs font-semibold text-redzone-ink tabular-nums">
+                      -450 Shared Pot
+                    </span>
+                  ) : opt.isTeamPot ? (
+                    <span className="rounded-md border border-verified/40 bg-verified-dim px-2 py-0.5 text-xs font-semibold text-verified tabular-nums">
+                      +350 Shared Pot
+                    </span>
+                  ) : null}
+                </div>
                 <p className="mt-1 text-sm text-ink-muted">{opt.description}</p>
               </button>
             ))}

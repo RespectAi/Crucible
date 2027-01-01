@@ -88,7 +88,7 @@ export function ArchetypeCard({ dossier }: ArchetypeCardProps) {
     ctx.font = "700 26px sans-serif";
     ctx.fillText(primaryStrengthHeading.slice(0, 34), 104, 394);
 
-    ctx.fillStyle = "#dc2626";
+    ctx.fillStyle = "#f87171";
     ctx.font = "600 18px sans-serif";
     ctx.fillText("PRIMARY LIABILITY", 632, 348);
     ctx.fillStyle = "#f4f4f5";
@@ -177,7 +177,7 @@ export function ArchetypeCard({ dossier }: ArchetypeCardProps) {
         </div>
 
         <div className="space-y-1.5 sm:border-l sm:border-hairline sm:pl-6">
-          <div className="text-sm font-semibold text-redzone">Primary liability</div>
+          <div className="text-sm font-semibold text-redzone-ink">Primary liability</div>
           <div className="font-display text-2xl font-bold text-ink tabular-nums">
             {dossier.primaryLiability.label} ({dossier.primaryLiability.score}/100)
           </div>

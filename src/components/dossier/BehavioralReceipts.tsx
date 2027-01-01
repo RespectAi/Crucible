@@ -28,7 +28,7 @@ export function BehavioralReceipts({ receipts }: BehavioralReceiptsProps) {
           const metricClass =
             item.kind === "strength" || item.kind === "hidden_superpower"
               ? "text-verified"
-              : "text-redzone";
+              : "text-redzone-ink";
 
           return (
             <div

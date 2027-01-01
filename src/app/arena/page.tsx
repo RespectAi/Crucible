@@ -4,7 +4,6 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowRight } from "lucide-react";
 import { StudioHeader } from "@/components/layout/StudioHeader";
-import { PageBackBar } from "@/components/layout/PageBackBar";
 import { loadProfile } from "@/lib/storage";
 import { ARENA_BONUS_TRIALS, CORE_TRIALS, TRIAL_REGISTRY } from "@/lib/trials/registry";
 import {
@@ -43,17 +42,17 @@ export default function SkillArenaPage() {
     <div className="min-h-screen bg-obsidian text-ink">
       <StudioHeader />
 
-      <main className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
-        <PageBackBar fallbackHref="/" backLabel="Back" showHomeLink />
+      <main id="main-content" className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
         <div className="flex flex-col justify-between gap-6 border-b border-hairline pb-8 md:flex-row md:items-end">
           <div className="max-w-2xl space-y-2">
             <h1 className="font-display text-4xl font-bold tracking-tight text-ink">
               Skill Arena
             </h1>
             <p className="text-base text-ink-muted">
-              Sharpen weak areas or test extra capabilities like working memory, observation,
-              patience, creativity, and negotiation. Every attempt generates a fresh procedural seed
-              so nothing can be memorized.
+              Sharpen weak areas or test six bonus capabilities: working memory, forensic
+              observation, endurance under temptation, applied creativity, zero-sum negotiation,
+              and covert emotional play and manipulation. Every attempt generates a fresh
+              procedural seed so nothing can be memorized.
             </p>
           </div>
 

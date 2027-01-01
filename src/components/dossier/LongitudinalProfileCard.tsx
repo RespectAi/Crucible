@@ -123,7 +123,7 @@ export function LongitudinalProfileCard({
               Calibration trend:{" "}
               <span
                 className={`font-semibold ${
-                  growthSummary.calibrationDelta >= 0 ? "text-verified" : "text-redzone"
+                  growthSummary.calibrationDelta >= 0 ? "text-verified" : "text-redzone-ink"
                 }`}
               >
                 {growthSummary.calibrationDelta >= 0
@@ -180,7 +180,7 @@ export function LongitudinalProfileCard({
                     : stat.trendDelta > 0
                       ? "text-verified"
                       : stat.trendDelta < 0
-                        ? "text-redzone"
+                        ? "text-redzone-ink"
                         : "text-ink-muted"
                 }`}
               >
@@ -198,7 +198,7 @@ export function LongitudinalProfileCard({
       {/* Recurring Weaknesses (only when seen 2+ times across runs) */}
       {recurringWeaknesses.length > 0 ? (
         <div className="space-y-3 border-t border-hairline pt-6">
-          <div className="text-sm font-semibold text-redzone">
+          <div className="text-sm font-semibold text-redzone-ink">
             Verified recurring habits ({recurringWeaknesses.length})
           </div>
           <div className="divide-y divide-hairline">
@@ -211,7 +211,7 @@ export function LongitudinalProfileCard({
                   <div className="font-display text-base font-semibold text-ink">{w.title}</div>
                   <p className="text-sm text-ink-muted">{w.latestEvidence}</p>
                 </div>
-                <span className="shrink-0 text-sm font-semibold text-redzone tabular-nums">
+                <span className="shrink-0 text-sm font-semibold text-redzone-ink tabular-nums">
                   Flagged in {w.occurrences} evaluations
                 </span>
               </div>

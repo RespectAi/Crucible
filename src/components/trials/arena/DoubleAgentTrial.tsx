@@ -28,7 +28,7 @@ interface DialogueLine {
 const TONE_BADGE_STYLES: Record<CastTone, string> = {
   convinced: "border-verified/50 bg-verified-dim text-verified",
   skeptical: "border-brass/50 bg-brass-dim text-brass",
-  defensive: "border-redzone/50 bg-redzone-dim text-redzone",
+  defensive: "border-redzone/50 bg-redzone-dim text-redzone-ink",
   calculating: "border-hairline-strong bg-studio text-ink-muted",
 };
 
@@ -42,7 +42,7 @@ function getCoverReadout(suspicion: number): { label: string; badgeClass: string
   if (suspicion <= 72) {
     return { label: "Heat Rising", badgeClass: "border-brass bg-brass-dim text-brass-bright" };
   }
-  return { label: "Cover Critical", badgeClass: "border-redzone/60 bg-redzone-dim text-redzone" };
+  return { label: "Cover Critical", badgeClass: "border-redzone/60 bg-redzone-dim text-redzone-ink" };
 }
 
 function getScapegoatReadout(heat: number): { label: string; badgeClass: string } {
@@ -63,7 +63,7 @@ function getStanceClass(stance?: string): string {
     case "Warming":
       return "text-verified";
     case "Locked in":
-      return "text-redzone";
+      return "text-redzone-ink";
     case "Guarded":
       return "text-brass";
     default:
@@ -94,6 +94,7 @@ export function DoubleAgentTrial({
   const [aiSource, setAiSource] = useState<"ai" | "fallback">("fallback");
   const [modelUsed, setModelUsed] = useState<string | undefined>(undefined);
 
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const startedAtRef = useRef(0);
   const remainingSecRef = useRef(scenario.timeLimitSec);
   const turnPromptTsRef = useRef(0);
@@ -141,6 +142,17 @@ export function DoubleAgentTrial({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, scenario.timeLimitSec]);
+
+  useEffect(() => {
+    if (phase !== "active") return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    messagesEndRef.current?.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, [messages, sending, phase]);
 
   function startTrial() {
     const now = Date.now();
@@ -266,7 +278,7 @@ export function DoubleAgentTrial({
         ...prev,
         ...data.replies.map((r) => ({ speaker: r.speaker, message: r.message, tone: r.tone })),
       ]);
-      studioAudio.play("tick");
+      studioAudio.play("comms");
     } catch {
       if (!submittingRef.current) {
         setMessages(prevMessages);
@@ -283,7 +295,7 @@ export function DoubleAgentTrial({
     if (submittingRef.current) return;
     submittingRef.current = true;
     setPhase("submitting");
-    studioAudio.play("confirm");
+    studioAudio.play("verdict");
 
     const snap = latestStateRef.current;
     const evasionPenalty = snap.turnsSent === 0 ? 26 : 0;
@@ -424,8 +436,10 @@ export function DoubleAgentTrial({
       subtitle="Conceal your secret move, read the room's emotions, and redirect suspicion calmly."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 8 of 8" : "Skill Arena · Emotional play")}
       timeRemainingSec={phase === "active" ? remainingSec : scenario.timeLimitSec}
+      totalTimeSec={scenario.timeLimitSec}
       inRedZone={phase === "active" && remainingSec <= 45}
       progressLabel={`${turnsSent} / ${scenario.maxTurns} exchanges`}
+      engineStatus={turnsSent > 0 ? (aiSource === "ai" ? "live" : "fallback") : undefined}
     >
       {phase === "briefing" ? (
         <div className="space-y-6">
@@ -504,7 +518,11 @@ export function DoubleAgentTrial({
               </div>
             </div>
 
-            <div className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
+            <div
+              role="log"
+              aria-live="polite"
+              className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
+            >
               {messages.map((line, idx) => (
                 <div
                   key={idx}
@@ -530,6 +548,7 @@ export function DoubleAgentTrial({
               {sending ? (
                 <div className="text-sm text-ink-muted">Castmates are weighing your tone...</div>
               ) : null}
+              <div ref={messagesEndRef} />
             </div>
 
             <div className="flex gap-2">

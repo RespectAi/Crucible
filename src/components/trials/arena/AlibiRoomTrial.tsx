@@ -245,6 +245,7 @@ export function AlibiRoomTrial({ seed, mode, stepLabel, onComplete }: TrialCompo
       subtitle="Compare the official security log against each suspect's statement and flag every contradiction."
       stepLabel={stepLabel ?? "Skill Arena · Observation"}
       timeRemainingSec={phase === "active" ? remainingSec : 18}
+      totalTimeSec={caseTimeLimitRef.current}
       inRedZone={phase === "active" && remainingSec <= 5}
       progressLabel={
         phase === "active" ? `Case ${caseIdx + 1} of ${cases.length}` : "5 timed forensic cases"
@@ -288,7 +289,7 @@ export function AlibiRoomTrial({ seed, mode, stepLabel, onComplete }: TrialCompo
           </div>
 
           <div className="space-y-2.5">
-            <div className="grid grid-cols-12 px-4 text-sm font-medium text-ink-muted">
+            <div className="hidden px-4 text-sm font-medium text-ink-muted sm:grid sm:grid-cols-12">
               <div className="col-span-3">Field</div>
               <div className="col-span-4">Official log</div>
               <div className="col-span-5">Witness statement</div>
@@ -301,20 +302,31 @@ export function AlibiRoomTrial({ seed, mode, stepLabel, onComplete }: TrialCompo
                   key={field.key}
                   type="button"
                   onClick={() => toggleField(field.key)}
-                  className={`grid w-full grid-cols-12 items-center rounded-xl border px-4 py-3.5 text-left text-sm transition-colors duration-150 ${
+                  className={`flex w-full flex-col gap-2 rounded-xl border px-4 py-3.5 text-left text-sm transition-colors duration-150 sm:grid sm:grid-cols-12 sm:items-center sm:gap-2 ${
                     selected
                       ? "border-brass bg-brass-dim text-ink"
                       : "border-hairline bg-panel text-ink hover:border-hairline-strong"
                   }`}
                 >
-                  <div className="col-span-3 font-medium text-ink-muted">{field.label}</div>
-                  <div className="col-span-4 font-semibold text-ink tabular-nums">
-                    {field.officialValue}
-                  </div>
-                  <div className="col-span-5 flex items-center justify-between gap-2 tabular-nums">
-                    <span className="font-semibold text-ink">{field.witnessValue}</span>
+                  <div className="flex items-center justify-between gap-2 sm:col-span-3 sm:block">
+                    <span className="font-medium text-ink-muted">{field.label}</span>
                     {selected ? (
-                      <span className="text-sm font-semibold text-brass">Flagged</span>
+                      <span className="text-xs font-semibold text-brass sm:hidden">Flagged</span>
+                    ) : null}
+                  </div>
+                  <div className="sm:col-span-4 tabular-nums">
+                    <span className="text-xs font-medium text-ink-muted sm:hidden">Official: </span>
+                    <span className="font-semibold text-ink">{field.officialValue}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 sm:col-span-5 tabular-nums">
+                    <div>
+                      <span className="text-xs font-medium text-ink-muted sm:hidden">Witness: </span>
+                      <span className="font-semibold text-ink">{field.witnessValue}</span>
+                    </div>
+                    {selected ? (
+                      <span className="hidden text-sm font-semibold text-brass sm:inline">
+                        Flagged
+                      </span>
                     ) : null}
                   </div>
                 </button>

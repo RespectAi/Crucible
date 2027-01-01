@@ -4,7 +4,6 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Download, Upload } from "lucide-react";
 import { StudioHeader } from "@/components/layout/StudioHeader";
-import { PageBackBar } from "@/components/layout/PageBackBar";
 import { ArchetypeCard } from "@/components/dossier/ArchetypeCard";
 import { BehavioralReceipts } from "@/components/dossier/BehavioralReceipts";
 import { LongitudinalProfileCard } from "@/components/dossier/LongitudinalProfileCard";
@@ -73,8 +72,7 @@ export default function DossierPage() {
     <div className="min-h-screen bg-obsidian text-ink">
       <StudioHeader />
 
-      <main className="mx-auto max-w-6xl space-y-10 px-5 py-10 sm:px-8 sm:py-14">
-        <PageBackBar fallbackHref="/" backLabel="Back" showHomeLink />
+      <main id="main-content" className="mx-auto max-w-6xl space-y-10 px-5 py-10 sm:px-8 sm:py-14">
         {!activeDossier ? (
           <div className="space-y-8">
             <section className="mx-auto max-w-2xl space-y-6 rounded-2xl border border-hairline bg-studio p-8 sm:p-12">
@@ -140,7 +138,9 @@ export default function DossierPage() {
 
               <div className="flex items-center gap-3">
                 {importStatus ? (
-                  <span className="text-sm text-brass">{importStatus}</span>
+                  <span role="status" aria-live="polite" className="text-sm text-brass">
+                    {importStatus}
+                  </span>
                 ) : null}
                 <button
                   type="button"
@@ -286,7 +286,7 @@ export default function DossierPage() {
                               delta >= 6
                                 ? "font-semibold text-verified"
                                 : delta <= -8
-                                  ? "font-semibold text-redzone"
+                                  ? "font-semibold text-redzone-ink"
                                   : "text-ink-muted"
                             }
                           >
@@ -304,7 +304,7 @@ export default function DossierPage() {
                             bench.percentile >= 85
                               ? "text-verified"
                               : bench.percentile < 38
-                                ? "text-redzone"
+                                ? "text-redzone-ink"
                                 : "text-brass"
                           }`}
                         >

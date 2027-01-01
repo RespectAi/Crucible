@@ -30,7 +30,7 @@ interface TableMessage {
 const TONE_BADGE_STYLES: Record<CastTone, string> = {
   convinced: "border-verified/40 bg-verified-dim text-verified",
   skeptical: "border-brass/40 bg-brass-dim text-brass",
-  defensive: "border-redzone/40 bg-redzone-dim text-redzone",
+  defensive: "border-redzone/40 bg-redzone-dim text-redzone-ink",
   calculating: "border-hairline-strong bg-studio text-ink-muted",
 };
 
@@ -70,6 +70,7 @@ export function EliminationTableTrial({
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const submittingRef = useRef(false);
   const sendingRef = useRef(false);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const realSaboteur = activeCast.find((c) => c.targetingPlayer) ?? activeCast[0];
 
@@ -105,6 +106,17 @@ export function EliminationTableTrial({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
+
+  useEffect(() => {
+    if (messages.length === 0) return;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    messagesEndRef.current?.scrollIntoView({
+      behavior: reduced ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, [messages.length]);
 
   function startTrial() {
     const now = Date.now();
@@ -302,7 +314,7 @@ export function EliminationTableTrial({
           tone: r.tone,
         })),
       ]);
-      studioAudio.play("tick");
+      studioAudio.play("comms");
     } catch {
       if (!submittingRef.current) {
         setMessages(prevMessages);
@@ -319,7 +331,7 @@ export function EliminationTableTrial({
     if (submittingRef.current) return;
     submittingRef.current = true;
     setPhase("submitting");
-    studioAudio.play("confirm");
+    studioAudio.play("verdict");
 
     const snap = latestStateRef.current;
     const readCorrectly = snap.accusedId === realSaboteur.id;
@@ -433,7 +445,9 @@ export function EliminationTableTrial({
       subtitle="Interrogate the cast, spot who is secretly targeting you, and flip a swing vote."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 6 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : 300}
+      totalTimeSec={300}
       inRedZone={phase === "active" && remainingSec <= 45}
+      engineStatus={turnsSent > 0 ? (aiSource === "ai" ? "live" : "fallback") : undefined}
       progressLabel={`${turnsSent} / 3 table exchanges`}
     >
       {phase === "briefing" ? (
@@ -473,7 +487,11 @@ export function EliminationTableTrial({
               </div>
             ) : null}
 
-            <div className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
+            <div
+              role="log"
+              aria-live="polite"
+              className="max-h-[320px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
+            >
               {messages.map((line, idx) => (
                 <div
                   key={idx}
@@ -499,6 +517,7 @@ export function EliminationTableTrial({
               {sending ? (
                 <div className="text-sm text-ink-muted">Table is responding...</div>
               ) : null}
+              <div ref={messagesEndRef} />
             </div>
 
             <div className="flex gap-2">

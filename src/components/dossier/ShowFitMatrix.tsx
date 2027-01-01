@@ -40,7 +40,7 @@ export function ShowFitMatrix({ showFits, castDebrief }: ShowFitMatrixProps) {
                 {entry.edgeSummary}
               </p>
               <p className="text-sm text-ink-muted">
-                <span className="font-semibold text-redzone">Elimination risk: </span>
+                <span className="font-semibold text-redzone-ink">Elimination risk: </span>
                 {entry.eliminationRisk}
               </p>
             </div>
@@ -77,7 +77,7 @@ export function ShowFitMatrix({ showFits, castDebrief }: ShowFitMatrixProps) {
                     item.verdict === "ally"
                       ? "text-verified"
                       : item.verdict === "rival"
-                        ? "text-redzone"
+                        ? "text-redzone-ink"
                         : "text-brass"
                   }`}
                 >

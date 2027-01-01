@@ -83,6 +83,19 @@ export function TemptationClockTrial({ seed, mode, stepLabel, onComplete }: Tria
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, config]);
 
+  useEffect(() => {
+    if (phase !== "active" || !activePulse) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        e.preventDefault();
+        confirmSilentPulse();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, activePulse]);
+
   function startTrial() {
     startedAtRef.current = Date.now();
     elapsedSecRef.current = 0;
@@ -245,6 +258,7 @@ export function TemptationClockTrial({ seed, mode, stepLabel, onComplete }: Tria
       subtitle="Hold composure through escalating buyout pressure while distinguishing real checks from traps."
       stepLabel={stepLabel ?? "Skill Arena · Patience"}
       timeRemainingSec={phase === "active" ? remainingSec : config.durationSec}
+      totalTimeSec={config.durationSec}
       inRedZone={Boolean(activeDecoy)}
       progressLabel={`${checksHit} / ${config.pulses.length} presence checks verified`}
     >
@@ -275,46 +289,94 @@ export function TemptationClockTrial({ seed, mode, stepLabel, onComplete }: Tria
               Elapsed {Math.floor(elapsedSec)}s of {config.durationSec}s
             </div>
 
-            {activePulse ? (
-              <button
-                type="button"
-                onClick={confirmSilentPulse}
-                className="mt-6 rounded-xl border border-verified bg-verified-dim px-6 py-3 text-base font-semibold text-verified transition-colors duration-150 hover:bg-verified hover:text-obsidian"
-              >
-                Confirm Presence
-              </button>
-            ) : activeTrap ? (
-              <button
-                type="button"
-                onClick={triggerTrapPulse}
-                className="mt-6 rounded-xl border border-brass bg-brass-dim px-6 py-3 text-base font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian"
-              >
-                Quick-Exit Override
-              </button>
-            ) : (
-              <div className="mt-6 text-sm text-ink-muted">
-                Stay sharp. Confirm emerald checks; hold back on amber overrides.
-              </div>
-            )}
+            <div className="mt-6 flex min-h-[88px] w-full max-w-sm flex-col items-center justify-center">
+              {activePulse ? (
+                <div role="alert" aria-live="assertive" className="w-full space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={confirmSilentPulse}
+                    className="w-full rounded-xl border border-verified bg-verified-dim px-6 py-3 text-base font-semibold text-verified transition-colors duration-150 hover:bg-verified hover:text-obsidian"
+                  >
+                    Confirm Presence
+                    <span className="hidden text-xs font-medium opacity-80 sm:inline">
+                      {" "}
+                      (Space)
+                    </span>
+                  </button>
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-hairline"
+                    aria-hidden="true"
+                  >
+                    <div
+                      className="h-full w-full origin-left bg-verified transition-transform duration-100 ease-linear"
+                      style={{
+                        transform: `scaleX(${Math.max(
+                          0,
+                          Math.min(
+                            1,
+                            (activePulse.atSec + activePulse.windowSec - elapsedSec) /
+                              activePulse.windowSec
+                          )
+                        )})`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : activeTrap ? (
+                <div className="w-full space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={triggerTrapPulse}
+                    className="w-full rounded-xl border border-brass bg-brass-dim px-6 py-3 text-base font-semibold text-brass transition-colors duration-150 hover:bg-brass hover:text-obsidian"
+                  >
+                    Quick-Exit Override
+                  </button>
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-hairline"
+                    aria-hidden="true"
+                  >
+                    <div
+                      className="h-full w-full origin-left bg-brass transition-transform duration-100 ease-linear"
+                      style={{
+                        transform: `scaleX(${Math.max(
+                          0,
+                          Math.min(
+                            1,
+                            (activeTrap.atSec + activeTrap.windowSec - elapsedSec) /
+                              activeTrap.windowSec
+                          )
+                        )})`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="text-sm text-ink-muted">
+                  Stay sharp. Confirm emerald checks; hold back on amber overrides.
+                </div>
+              )}
+            </div>
           </div>
 
-          {activeDecoy ? (
-            <div className="flex flex-col items-start justify-between gap-4 rounded-xl border border-redzone bg-redzone-dim p-5 sm:flex-row sm:items-center">
-              <div>
-                <div className="font-display text-lg font-semibold text-ink">
-                  Buyout offer: ${activeDecoy.buyoutOffer.toLocaleString()}
+          <div className="min-h-[92px]">
+            {activeDecoy ? (
+              <div className="flex flex-col items-start justify-between gap-4 rounded-xl border border-redzone bg-redzone-dim p-5 sm:flex-row sm:items-center">
+                <div>
+                  <div className="font-display text-lg font-semibold text-ink">
+                    Buyout offer: ${activeDecoy.buyoutOffer.toLocaleString()}
+                  </div>
+                  <p className="mt-1 text-sm text-ink-muted">{activeDecoy.headline}</p>
                 </div>
-                <p className="mt-1 text-sm text-ink-muted">{activeDecoy.headline}</p>
+                <button
+                  type="button"
+                  onClick={takeEarlyBuyout}
+                  className="shrink-0 rounded-xl border border-redzone bg-studio px-5 py-2.5 text-sm font-semibold text-redzone-ink transition-colors duration-150 hover:bg-redzone hover:text-ink"
+                >
+                  Fold &amp; take ${activeDecoy.buyoutOffer.toLocaleString()}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={takeEarlyBuyout}
-                className="shrink-0 rounded-xl border border-redzone bg-studio px-5 py-2.5 text-sm font-semibold text-redzone transition-colors duration-150 hover:bg-redzone hover:text-ink"
-              >
-                Fold &amp; take ${activeDecoy.buyoutOffer.toLocaleString()}
-              </button>
-            </div>
-          ) : null}
+            ) : null}
+          </div>
         </div>
       )}
     </TrialShell>

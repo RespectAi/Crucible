@@ -29,8 +29,8 @@ const COLOR_HEX: Record<CardColor, string> = {
 const BORDER_STYLE: Record<CardBorder, string> = {
   solid: "border-2 border-solid",
   dashed: "border-2 border-dashed",
-  double: "border-4 border-double",
-  dotted: "border-2 border-dotted",
+  double: "border-[5px] border-double",
+  dotted: "border-[3px] border-dotted",
 };
 
 function ShapeIcon({ shape, color }: { shape: CardShape; color: CardColor }) {
@@ -54,10 +54,12 @@ function CardVisual({
   card,
   label,
   highlight,
+  hotkey,
 }: {
   card: RuleCard;
   label?: string;
   highlight?: "correct" | "wrong" | null;
+  hotkey?: number;
 }) {
   const borderClass = BORDER_STYLE[card.border];
   const colorBorder =
@@ -69,8 +71,16 @@ function CardVisual({
 
   return (
     <div
-      className={`flex flex-col items-center justify-between rounded-xl px-4 py-4 transition-colors duration-150 ${borderClass} ${colorBorder}`}
+      className={`relative flex flex-col items-center justify-between rounded-xl px-4 py-4 transition-colors duration-150 ${borderClass} ${colorBorder}`}
     >
+      {typeof hotkey === "number" ? (
+        <kbd
+          aria-hidden="true"
+          className="absolute top-2 left-2 inline-flex h-5 min-w-5 items-center justify-center rounded border border-hairline-strong bg-obsidian/80 px-1 font-mono text-[11px] font-semibold text-ink-muted"
+        >
+          {hotkey}
+        </kbd>
+      ) : null}
       <div className="flex min-h-[68px] flex-wrap items-center justify-center gap-2">
         {Array.from({ length: card.count }).map((_, i) => (
           <ShapeIcon key={i} shape={card.shape} color={card.color} />
@@ -78,8 +88,8 @@ function CardVisual({
       </div>
       <div className="mt-3 text-center text-sm text-ink-muted">
         {label ? <span className="font-medium text-ink">{label}</span> : null}
-        <div className="text-sm capitalize text-ink-muted">
-          {card.border} border
+        <div className="text-xs capitalize text-ink-muted">
+          {card.count} {card.color} {card.shape} · {card.border}
         </div>
       </div>
     </div>
@@ -329,6 +339,7 @@ export function HiddenRuleTrial({ seed, mode, stepLabel, onComplete }: TrialComp
       subtitle="Match each vault card to the right anchor station. The hidden rule shifts silently mid-run."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 2 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? cardRemainingSec : CARD_PACE_LIMIT_SEC}
+      totalTimeSec={CARD_PACE_LIMIT_SEC}
       inRedZone={phase === "active" && cardRemainingSec <= 3}
       progressLabel={
         phase === "active"
@@ -365,12 +376,14 @@ export function HiddenRuleTrial({ seed, mode, stepLabel, onComplete }: TrialComp
                 <button
                   key={idx}
                   type="button"
+                  aria-label={`Station ${idx + 1}: ${anchor.count} ${anchor.color} ${anchor.shape}${anchor.count > 1 ? "s" : ""}, ${anchor.border} border`}
                   onClick={() => handleSelectAnchor(idx)}
                   className="text-left transition-transform duration-150 hover:-translate-y-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-brass"
                 >
                   <CardVisual
                     card={anchor}
                     label={`Station ${idx + 1}`}
+                    hotkey={idx + 1}
                     highlight={
                       feedback?.slot === idx ? (feedback.ok ? "correct" : "wrong") : null
                     }

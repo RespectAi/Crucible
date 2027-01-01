@@ -229,7 +229,7 @@ export function SequenceEchoTrial({ seed, mode, stepLabel, onComplete }: TrialCo
     const tierSnapshot = adaptiveRef.current.tier;
     const recallElapsedMs = Math.max(250, Date.now() - recallStartedAtRef.current);
     const avgStepMs = Math.round(recallElapsedMs / Math.max(1, seq.length));
-    studioAudio.play(perfect ? "confirm" : "error");
+    studioAudio.play(perfect ? (seq.length >= 5 ? "vault_unlock" : "confirm") : "error");
 
     telemetryRef.current.push({
       type: "memory_recall",
@@ -370,6 +370,7 @@ export function SequenceEchoTrial({ seed, mode, stepLabel, onComplete }: TrialCo
       subtitle="Hold spatial patterns in memory while solving sudden mental-math interference."
       stepLabel={stepLabel ?? "Skill Arena · Memory"}
       timeRemainingSec={phase === "distractor" || phase === "recall" ? remainingSec : undefined}
+      totalTimeSec={phase === "distractor" ? DISTRACTOR_LIMIT_SEC : phase === "recall" ? RECALL_LIMIT_SEC : null}
       inRedZone={(phase === "distractor" || phase === "recall") && (remainingSec ?? 99) <= 4}
       progressLabel={
         phase === "briefing"

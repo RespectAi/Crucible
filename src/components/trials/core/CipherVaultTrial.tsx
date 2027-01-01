@@ -272,7 +272,7 @@ export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialCom
     });
 
     if (exact === 4) {
-      studioAudio.play("confirm");
+      studioAudio.play("vault_unlock");
       finishedRef.current = true;
       finalize(true, nextProbes, remainingSec);
       return;
@@ -433,6 +433,7 @@ export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialCom
       subtitle="Crack the unique 4-symbol code using forensic starter clues and diagnostic probes."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 3 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : puzzle.timeLimitSec}
+      totalTimeSec={puzzle.timeLimitSec}
       inRedZone={phase === "active" && remainingSec <= 25}
       progressLabel={`${probes.length} / ${puzzle.maxProbes} probes used`}
     >
@@ -510,44 +511,39 @@ export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialCom
                         if (hoverSlot === idx) setHoverSlot(null);
                       }}
                       onDrop={(e) => handleSlotDrop(e, idx)}
-                      onClick={() => handleSlotClick(idx)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          handleSlotClick(idx);
-                        }
-                      }}
-                      className={`relative flex h-20 select-none flex-col items-center justify-center rounded-xl border px-2 text-sm font-semibold transition-colors duration-150 ${
+                      className={`relative h-20 select-none rounded-xl border transition-colors duration-150 ${
                         isHovered
                           ? "border-brass-bright bg-brass/25 text-ink"
                           : isSelected
                             ? "border-brass bg-brass-dim ring-2 ring-brass/60 text-ink"
                             : sym
                               ? "cursor-grab border-brass bg-brass-dim text-ink active:cursor-grabbing"
-                              : "cursor-pointer border-dashed border-hairline-strong bg-panel text-ink-muted hover:border-brass/60"
+                              : "border-dashed border-hairline-strong bg-panel text-ink-muted hover:border-brass/60"
                       }`}
                     >
+                      <button
+                        type="button"
+                        onClick={() => handleSlotClick(idx)}
+                        aria-label={`Slot ${idx + 1}: ${sym ?? "empty"}`}
+                        className="flex h-full w-full flex-col items-center justify-center rounded-xl px-2 text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-brass"
+                      >
+                        <span className="text-sm font-normal text-ink-muted">Slot {idx + 1}</span>
+                        <span className="mt-0.5 flex items-center gap-1 font-display text-base">
+                          {sym ? <GripVertical className="h-3.5 w-3.5 text-brass" /> : null}
+                          <span>{sym ?? (isHovered ? "Drop here" : "Empty")}</span>
+                        </span>
+                      </button>
+
                       {sym ? (
                         <button
                           type="button"
                           aria-label={`Remove ${sym} from Slot ${idx + 1}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            clearSlot(idx);
-                          }}
-                          className="absolute top-1.5 right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md bg-obsidian/70 text-ink-muted transition-colors duration-150 hover:bg-redzone hover:text-ink"
+                          onClick={() => clearSlot(idx)}
+                          className="absolute top-1.5 right-1.5 z-10 inline-flex h-6 w-6 items-center justify-center rounded-md bg-obsidian/70 text-ink-muted transition-colors duration-150 hover:bg-redzone hover:text-ink"
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
                       ) : null}
-
-                      <span className="text-sm font-normal text-ink-muted">Slot {idx + 1}</span>
-                      <span className="mt-0.5 flex items-center gap-1 font-display text-base">
-                        {sym ? <GripVertical className="h-3.5 w-3.5 text-brass" /> : null}
-                        <span>{sym ?? (isHovered ? "Drop here" : "Empty")}</span>
-                      </span>
                     </div>
                   );
                 })}
@@ -597,7 +593,9 @@ export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialCom
             </div>
 
             {statusMessage ? (
-              <p className="text-sm font-medium text-brass">{statusMessage}</p>
+              <p role="status" aria-live="polite" className="text-sm font-medium text-brass">
+                {statusMessage}
+              </p>
             ) : null}
 
             <button
@@ -621,28 +619,52 @@ export function CipherVaultTrial({ seed, mode, stepLabel, onComplete }: TrialCom
               </p>
             ) : (
               <div className="space-y-3">
-                {probes.map((probe, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-xl border border-hairline bg-panel px-4 py-3"
-                  >
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="font-medium text-ink-muted tabular-nums">
-                        Probe {idx + 1}
-                      </span>
-                      <span className="font-semibold text-ink tabular-nums">
-                        {probe.exact} exact · {probe.misplaced} misplaced
-                      </span>
-                    </div>
-                    <div className="mt-2 grid grid-cols-4 gap-1.5 text-center font-display text-sm font-medium text-ink">
-                      {probe.guess.map((g, gIdx) => (
-                        <span key={gIdx} className="rounded bg-studio py-1">
-                          {g}
+                {probes.map((probe, idx) => {
+                  const pins: Array<"exact" | "misplaced" | "miss"> = [
+                    ...Array<"exact">(probe.exact).fill("exact"),
+                    ...Array<"misplaced">(probe.misplaced).fill("misplaced"),
+                    ...Array<"miss">(Math.max(0, 4 - probe.exact - probe.misplaced)).fill("miss"),
+                  ];
+
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded-xl border border-hairline bg-panel px-4 py-3"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-sm">
+                        <span className="font-medium text-ink-muted tabular-nums">
+                          Probe {idx + 1}
                         </span>
-                      ))}
+                        <div className="flex items-center gap-2.5">
+                          <span className="inline-flex items-center gap-1.5" aria-hidden="true">
+                            {pins.map((pin, pIdx) => (
+                              <span
+                                key={pIdx}
+                                className={`h-2.5 w-2.5 rounded-full ${
+                                  pin === "exact"
+                                    ? "bg-brass"
+                                    : pin === "misplaced"
+                                      ? "border-2 border-brass bg-transparent"
+                                      : "bg-hairline-strong"
+                                }`}
+                              />
+                            ))}
+                          </span>
+                          <span className="font-semibold text-ink tabular-nums">
+                            {probe.exact} exact · {probe.misplaced} misplaced
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mt-2 grid grid-cols-4 gap-1.5 text-center font-display text-sm font-medium text-ink">
+                        {probe.guess.map((g, gIdx) => (
+                          <span key={gIdx} className="rounded bg-studio py-1">
+                            {g}
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

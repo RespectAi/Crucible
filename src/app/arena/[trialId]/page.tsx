@@ -164,8 +164,8 @@ export default function ArenaTrialPage() {
     <div className="min-h-screen bg-obsidian text-ink">
       <StudioHeader />
 
-      <main className="mx-auto max-w-5xl px-5 py-10 sm:px-8 sm:py-14">
-        <PageBackBar fallbackHref="/arena" backLabel="Back to Skill Arena" showHomeLink />
+      <main id="main-content" className="mx-auto max-w-5xl px-5 py-10 sm:px-8 sm:py-14">
+        <PageBackBar fallbackHref="/arena" backLabel="Back to Skill Arena" showHomeLink={false} />
 
         {isSeededDuel && !result ? (
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brass/60 bg-brass-dim px-5 py-3.5 text-sm">
@@ -206,7 +206,7 @@ export default function ArenaTrialPage() {
                     ? "text-verified"
                     : outcome === "tie"
                       ? "text-brass"
-                      : "text-redzone";
+                      : "text-redzone-ink";
                 const titleText =
                   outcome === "win"
                     ? `Duel Won vs ${challengerName} (+${delta} pts)`
@@ -300,7 +300,7 @@ export default function ArenaTrialPage() {
 
             {result.weaknessSignals.length > 0 ? (
               <div className="space-y-2 rounded-xl border border-redzone/50 bg-redzone-dim p-5">
-                <div className="text-sm font-semibold text-redzone">Weakness detected</div>
+                <div className="text-sm font-semibold text-redzone-ink">Weakness detected</div>
                 {result.weaknessSignals.map((w, idx) => (
                   <div key={idx} className="space-y-1">
                     <div className="font-display text-base font-semibold text-ink">{w.title}</div>

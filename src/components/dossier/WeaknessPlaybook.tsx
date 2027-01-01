@@ -37,7 +37,7 @@ export function WeaknessPlaybook({
       {/* Detected Telemetry Weaknesses */}
       {weaknesses.length > 0 ? (
         <div className="space-y-3 border-b border-hairline pb-6">
-          <div className="text-sm font-semibold text-redzone">
+          <div className="text-sm font-semibold text-redzone-ink">
             Detected telemetry cracks ({weaknesses.length})
           </div>
           <div className="divide-y divide-hairline">
@@ -54,7 +54,7 @@ export function WeaknessPlaybook({
                 </div>
                 <span
                   className={`shrink-0 text-sm font-semibold ${
-                    w.severity === "high" ? "text-redzone" : "text-brass"
+                    w.severity === "high" ? "text-redzone-ink" : "text-brass"
                   }`}
                 >
                   {w.severity === "high" ? "High priority" : "Moderate leak"}

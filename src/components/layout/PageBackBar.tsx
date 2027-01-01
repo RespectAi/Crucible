@@ -19,10 +19,16 @@ export function PageBackBar({
 
   function handleBack() {
     if (typeof window !== "undefined" && window.history.length > 1) {
-      router.back();
-    } else {
-      router.push(fallbackHref);
+      try {
+        if (document.referrer && new URL(document.referrer).origin === window.location.origin) {
+          router.back();
+          return;
+        }
+      } catch {
+        // Fall through to fallbackHref
+      }
     }
+    router.push(fallbackHref);
   }
 
   return (

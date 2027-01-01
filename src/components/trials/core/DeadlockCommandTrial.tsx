@@ -30,7 +30,7 @@ interface ChatLine {
 const TONE_BADGE_STYLES: Record<CastTone, string> = {
   convinced: "border-verified/40 bg-verified-dim text-verified",
   skeptical: "border-brass/40 bg-brass-dim text-brass",
-  defensive: "border-redzone/40 bg-redzone-dim text-redzone",
+  defensive: "border-redzone/40 bg-redzone-dim text-redzone-ink",
   calculating: "border-hairline-strong bg-studio text-ink-muted",
 };
 
@@ -71,6 +71,7 @@ export function DeadlockCommandTrial({
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const submittingRef = useRef(false);
   const sendingRef = useRef(false);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const latestStateRef = useRef({
     chat,
     assignments,
@@ -103,6 +104,17 @@ export function DeadlockCommandTrial({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
+
+  useEffect(() => {
+    if (chat.length === 0) return;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    messagesEndRef.current?.scrollIntoView({
+      behavior: reduced ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, [chat.length]);
 
   function startTrial() {
     const now = Date.now();
@@ -225,7 +237,7 @@ export function DeadlockCommandTrial({
           tone: r.tone,
         })),
       ]);
-      studioAudio.play("tick");
+      studioAudio.play("comms");
     } catch {
       if (!submittingRef.current) {
         // Do not burn the player's turn if an unexpected client failure occurs
@@ -246,7 +258,7 @@ export function DeadlockCommandTrial({
 
     submittingRef.current = true;
     setPhase("submitting");
-    studioAudio.play("confirm");
+    studioAudio.play("verdict");
 
     // Check specialty matching and duplicate assignment mistakes
     const assignedCastIds = Object.values(snap.assignments).filter(Boolean);
@@ -392,13 +404,18 @@ export function DeadlockCommandTrial({
     onComplete(result);
   }
 
+  const assignedValues = Object.values(assignments).filter(Boolean);
+  const hasDuplicateAssignment = new Set(assignedValues).size < assignedValues.length;
+
   return (
     <TrialShell
       title="Deadlock Command"
       subtitle="Step into a live AI war room, address conflicting teammates, and lock crisis assignments."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 5 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? remainingSec : 300}
+      totalTimeSec={300}
       inRedZone={phase === "active" && remainingSec <= 45}
+      engineStatus={turnsSent > 0 ? (aiSource === "ai" ? "live" : "fallback") : undefined}
       progressLabel={`${turnsSent} / 3 command messages`}
     >
       {phase === "briefing" ? (
@@ -432,7 +449,11 @@ export function DeadlockCommandTrial({
                 </span>
               ) : null}
             </div>
-            <div className="max-h-[340px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
+            <div
+              role="log"
+              aria-live="polite"
+              className="max-h-[340px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
+            >
               {chat.map((line, idx) => (
                 <div
                   key={idx}
@@ -458,6 +479,7 @@ export function DeadlockCommandTrial({
               {sending ? (
                 <div className="text-sm text-ink-muted">Castmates are reacting...</div>
               ) : null}
+              <div ref={messagesEndRef} />
             </div>
 
             <div className="flex gap-2">
@@ -549,6 +571,12 @@ export function DeadlockCommandTrial({
                 className="w-full rounded-lg border border-hairline-strong bg-panel px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-brass focus:outline-none"
               />
             </div>
+
+            {hasDuplicateAssignment && phase === "active" ? (
+              <p role="alert" className="text-xs font-medium text-redzone-ink">
+                Duplicate station owner detected. Assign a unique castmate to each station before locking.
+              </p>
+            ) : null}
 
             {turnsSent < 1 && phase === "active" ? (
               <p className="text-xs text-ink-muted">

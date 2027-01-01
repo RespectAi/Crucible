@@ -23,7 +23,7 @@ const TURN_TIME_LIMIT_SEC = 45;
 const TONE_BADGE_STYLES: Record<RivalTone, string> = {
   convinced: "border-verified/50 bg-verified-dim text-verified",
   skeptical: "border-brass/50 bg-brass-dim text-brass",
-  defensive: "border-redzone/50 bg-redzone-dim text-redzone",
+  defensive: "border-redzone/50 bg-redzone-dim text-redzone-ink",
   calculating: "border-hairline-strong bg-studio text-ink-muted",
 };
 
@@ -45,7 +45,9 @@ export function ZeroSumSplitTrial({
   const [lines, setLines] = useState<DealLine[]>([]);
   const [counterOfferPct, setCounterOfferPct] = useState<number | null>(null);
   const [rubricNote, setRubricNote] = useState<string | null>(null);
+  const [lastAiSource, setLastAiSource] = useState<"ai" | "fallback" | null>(null);
 
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const startedAtRef = useRef(0);
   const turnStartedAtRef = useRef(0);
   const sendingRef = useRef(false);
@@ -88,6 +90,17 @@ export function ZeroSumSplitTrial({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, turn]);
 
+  useEffect(() => {
+    if (phase !== "active") return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    messagesEndRef.current?.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, [lines, sending, phase]);
+
   function startTrial() {
     startedAtRef.current = Date.now();
     turnStartedAtRef.current = Date.now();
@@ -101,6 +114,7 @@ export function ZeroSumSplitTrial({
     setRationale("");
     setCounterOfferPct(null);
     setRubricNote(null);
+    setLastAiSource(null);
     setLines([
       {
         speaker: scenario.rival.name,
@@ -154,6 +168,7 @@ export function ZeroSumSplitTrial({
       currentPool: activePool,
     });
 
+    setLastAiSource(data.source);
     persuasionScoresRef.current.push(data.rubricSnapshot.persuasion);
     if (data.rubricSnapshot.note) {
       setRubricNote(data.rubricSnapshot.note);
@@ -179,7 +194,7 @@ export function ZeroSumSplitTrial({
       data.negotiationStatus?.walkedAway || (activeTurn >= scenario.maxTurns && !accepted);
 
     if (accepted) {
-      studioAudio.play("confirm");
+      studioAudio.play("vault_unlock");
       sendingRef.current = false;
       setSending(false);
       finalize({
@@ -194,7 +209,7 @@ export function ZeroSumSplitTrial({
     }
 
     if (walkedAway) {
-      studioAudio.play("error");
+      studioAudio.play("verdict");
       sendingRef.current = false;
       setSending(false);
       finalize({
@@ -208,7 +223,7 @@ export function ZeroSumSplitTrial({
       return;
     }
 
-    studioAudio.play("tick");
+    studioAudio.play("comms");
     sendingRef.current = false;
     setSending(false);
     setTurn(Math.min(scenario.maxTurns, activeTurn + 1));
@@ -314,8 +329,10 @@ export function ZeroSumSplitTrial({
       subtitle={`Negotiate a shrinking prize pool with ${scenario.rival.name} before the deal collapses.`}
       stepLabel={stepLabel ?? "Skill Arena · Negotiation"}
       timeRemainingSec={phase === "active" ? remainingSec : TURN_TIME_LIMIT_SEC}
+      totalTimeSec={TURN_TIME_LIMIT_SEC}
       inRedZone={phase === "active" && remainingSec <= 10}
       progressLabel={`Turn ${turn} of ${scenario.maxTurns} · Pool $${currentPool.toLocaleString()}`}
+      engineStatus={lastAiSource ? (lastAiSource === "ai" ? "live" : "fallback") : undefined}
     >
       {phase === "briefing" ? (
         <div className="space-y-6">
@@ -358,7 +375,11 @@ export function ZeroSumSplitTrial({
             </div>
           </div>
 
-          <div className="max-h-[260px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4">
+          <div
+            role="log"
+            aria-live="polite"
+            className="max-h-[260px] space-y-3 overflow-y-auto rounded-xl border border-hairline bg-obsidian/70 p-4"
+          >
             {lines.map((line, idx) => (
               <div
                 key={idx}
@@ -386,6 +407,7 @@ export function ZeroSumSplitTrial({
                 {scenario.rival.name} is weighing your offer...
               </div>
             ) : null}
+            <div ref={messagesEndRef} />
           </div>
 
           {rubricNote ? (

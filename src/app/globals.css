@@ -13,6 +13,7 @@
   --color-brass-bright: #e7b95e;
   --color-brass-dim: rgba(217, 164, 65, 0.14);
   --color-redzone: #dc2626;
+  --color-redzone-ink: #f87171;
   --color-redzone-dim: rgba(220, 38, 38, 0.16);
   --color-verified: #10b981;
   --color-verified-dim: rgba(16, 185, 129, 0.14);
@@ -48,15 +49,28 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Controlled studio glow backdrop for the opening stage */
+/* Architectural obsidian & brass broadcast soundstage backdrop */
 .studio-stage-bg {
-  background:
-    radial-gradient(68% 52% at 50% 0%, rgba(217, 164, 65, 0.15) 0%, rgba(217, 164, 65, 0.03) 48%, transparent 78%),
-    linear-gradient(180deg, #0d0e13 0%, #09090b 65%);
+  background-color: var(--color-obsidian);
+  background-image:
+    radial-gradient(72% 46% at 50% 0%, rgba(217, 164, 65, 0.16) 0%, rgba(217, 164, 65, 0.03) 44%, transparent 74%),
+    linear-gradient(90deg, transparent calc(50% - 576px), rgba(217, 164, 65, 0.07) calc(50% - 575px), transparent calc(50% - 574px), transparent calc(50% + 574px), rgba(217, 164, 65, 0.07) calc(50% + 575px), transparent calc(50% + 576px)),
+    linear-gradient(180deg, #0c0d12 0%, #09090b 68%);
+}
+
+@keyframes redzone-breath {
+  0%,
+  100% {
+    box-shadow: inset 0 0 64px rgba(220, 38, 38, 0.14);
+  }
+  50% {
+    box-shadow: inset 0 0 96px rgba(220, 38, 38, 0.28);
+  }
 }
 
 .redzone-ambient {
-  box-shadow: inset 0 0 80px rgba(220, 38, 38, 0.22);
+  box-shadow: inset 0 0 80px rgba(220, 38, 38, 0.2);
+  animation: redzone-breath 1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 /* Custom range input styling in obsidian & brass */
@@ -65,8 +79,13 @@ input[type="range"].brass-slider {
   appearance: none;
   height: 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   outline: none;
+}
+
+input[type="range"].brass-slider:focus-visible {
+  outline: 2px solid var(--color-brass);
+  outline-offset: 4px;
 }
 
 input[type="range"].brass-slider::-webkit-slider-thumb {
@@ -103,5 +122,10 @@ input[type="range"].brass-slider::-moz-range-thumb {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .redzone-ambient {
+    animation: none;
+    box-shadow: inset 0 0 72px rgba(220, 38, 38, 0.2);
   }
 }

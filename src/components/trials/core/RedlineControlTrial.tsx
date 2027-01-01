@@ -25,12 +25,52 @@ interface ActiveFault extends RedlineFaultEvent {
   expiresAtMs: number;
 }
 
-const ACTION_BUTTONS: Array<{ id: RedlineAction; label: string }> = [
-  { id: "purge", label: "Purge" },
-  { id: "reroute", label: "Reroute" },
-  { id: "stabilize", label: "Stabilize" },
-  { id: "ignore", label: "Dismiss ghost" },
+const ACTION_BUTTONS: Array<{ id: RedlineAction; label: string; shortcut: string }> = [
+  { id: "purge", label: "Purge", shortcut: "Q" },
+  { id: "reroute", label: "Reroute", shortcut: "W" },
+  { id: "stabilize", label: "Stabilize", shortcut: "E" },
+  { id: "ignore", label: "Dismiss ghost", shortcut: "R" },
 ];
+
+const SHORTCUT_TO_ACTION: Record<string, RedlineAction> = {
+  q: "purge",
+  w: "reroute",
+  e: "stabilize",
+  r: "ignore",
+};
+
+function priorityRank(priority: RedlineFaultEvent["priority"]): number {
+  if (priority === "critical") return 0;
+  if (priority === "standard") return 1;
+  return 2;
+}
+
+function pickKeyboardTarget(
+  faults: ActiveFault[],
+  action?: RedlineAction
+): ActiveFault | null {
+  if (faults.length === 0) return null;
+
+  if (action === "ignore") {
+    const ghosts = faults
+      .filter((f) => f.priority === "noise")
+      .sort((a, b) => a.expiresAtMs - b.expiresAtMs);
+    if (ghosts.length > 0) return ghosts[0];
+  }
+
+  let best = faults[0];
+  for (let i = 1; i < faults.length; i += 1) {
+    const candidate = faults[i];
+    const bestRank = priorityRank(best.priority);
+    const candRank = priorityRank(candidate.priority);
+    if (candRank < bestRank) {
+      best = candidate;
+    } else if (candRank === bestRank && candidate.expiresAtMs < best.expiresAtMs) {
+      best = candidate;
+    }
+  }
+  return best;
+}
 
 export function RedlineControlTrial({
   seed,
@@ -42,6 +82,7 @@ export function RedlineControlTrial({
   const config = useMemo(() => generateRedlineConfig(seed), [seed]);
   const [phase, setPhase] = useState<"briefing" | "active" | "done">("briefing");
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [nowMs, setNowMs] = useState(0);
   const [activeFaults, setActiveFaults] = useState<ActiveFault[]>([]);
   const [scoreStats, setScoreStats] = useState({ resolved: 0, errors: 0, missed: 0 });
   const [feedback, setFeedback] = useState<{ station: number; ok: boolean } | null>(null);
@@ -63,6 +104,9 @@ export function RedlineControlTrial({
   const tiltFollowupTimerRef = useRef<number | null>(null);
   const telemetryRef = useRef<TelemetryEvent[]>([]);
   const finishedRef = useRef(false);
+  const handleStationActionRef = useRef<(fault: ActiveFault, action: RedlineAction) => void>(
+    () => {}
+  );
 
   const timeRemainingSec = Math.max(0, config.durationSec - elapsedSec);
   const inRedZone = phase === "active" && elapsedSec >= config.redZoneStartSec;
@@ -89,6 +133,7 @@ export function RedlineControlTrial({
       const dtSec = Math.max(0, (now - lastTickMsRef.current) / 1000);
       lastTickMsRef.current = now;
       const elapsed = (now - startedAtRef.current) / 1000;
+      setNowMs(now);
       setElapsedSec(elapsed);
 
       // Silently advance effective fault-stream clock by adaptive tier (zero UI giveaway)
@@ -326,6 +371,7 @@ export function RedlineControlTrial({
     totalHiddenMsRef.current = 0;
     telemetryRef.current = [];
     finishedRef.current = false;
+    setNowMs(now);
     setElapsedSec(0);
     setActiveFaults([]);
     setScoreStats({ resolved: 0, errors: 0, missed: 0 });
@@ -445,6 +491,31 @@ export function RedlineControlTrial({
       errors: s.errors + (isCorrect ? 0 : 1),
     }));
   }
+
+  handleStationActionRef.current = handleStationAction;
+
+  useEffect(() => {
+    if (phase !== "active") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
+      const action = SHORTCUT_TO_ACTION[e.key.toLowerCase()];
+      if (!action) return;
+
+      const urgent = pickKeyboardTarget(liveFaultsRef.current, action);
+      if (!urgent) return;
+
+      e.preventDefault();
+      handleStationActionRef.current(urgent, action);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [phase]);
 
   function finalizeTrial() {
     if (feedbackTimerRef.current !== null) {
@@ -571,7 +642,9 @@ export function RedlineControlTrial({
       subtitle="Clear studio faults using this run's randomized protocol key while ignoring false sensor ghosts."
       stepLabel={stepLabel ?? (mode === "gauntlet" ? "Trial 1 of 6" : "Arena drill")}
       timeRemainingSec={phase === "active" ? timeRemainingSec : config.durationSec}
+      totalTimeSec={config.durationSec}
       inRedZone={inRedZone}
+      ariaAnnouncement={inRedZone ? "Red zone active. Final countdown." : undefined}
       progressLabel={
         phase === "active"
           ? `${scoreStats.resolved} cleared · ${scoreStats.errors + scoreStats.missed} faults lost`
@@ -583,7 +656,8 @@ export function RedlineControlTrial({
           <p className="max-w-2xl text-base text-ink-muted">
             Every run randomizes which fix clears each fault so muscle memory cannot carry you.
             Memorize or reference the protocol strip below, prioritize Critical alerts first, and
-            dismiss Sensor Ghosts instead of firing real fixes at them.
+            dismiss Sensor Ghosts instead of firing real fixes at them. On desktop, Q/W/E target
+            the highlighted urgent fault and R dismisses the earliest Sensor Ghost.
           </p>
 
           <div className="grid gap-3 border-y border-hairline py-5 sm:grid-cols-2 lg:grid-cols-4">
@@ -612,7 +686,7 @@ export function RedlineControlTrial({
             {config.protocolKey.map((item) => (
               <div
                 key={item.code}
-                className="flex items-center justify-between rounded-lg bg-panel px-3 py-2 text-sm"
+                className="flex items-center justify-between gap-2 rounded-lg bg-panel px-3 py-2 text-sm"
               >
                 <span className="text-ink-muted">{item.label}</span>
                 <span className="font-semibold text-brass">
@@ -624,24 +698,32 @@ export function RedlineControlTrial({
 
           {/* 6 Studio Subsystems */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {config.stations.map((stationName, index) => {
+            {(() => {
+              const urgentTargetId = pickKeyboardTarget(activeFaults, "purge")?.id ?? null;
+              const dismissTargetId = pickKeyboardTarget(activeFaults, "ignore")?.id ?? null;
+              return config.stations.map((stationName, index) => {
               const fault = activeFaults.find((f) => f.stationIndex === index);
               const fb = feedback?.station === index ? feedback : null;
               const isCritical = fault?.priority === "critical";
               const isNoise = fault?.priority === "noise";
+              const isUrgentKeyTarget = Boolean(fault && fault.id === urgentTargetId);
+              const isDismissKeyTarget = Boolean(fault && fault.id === dismissTargetId);
+              const ttlRatio = fault
+                ? Math.max(0, Math.min(1, (fault.expiresAtMs - nowMs) / (fault.ttlSec * 1000)))
+                : 0;
 
               return (
                 <div
                   key={stationName}
-                  className={`flex min-h-[196px] flex-col justify-between rounded-xl border p-4 transition-colors duration-150 ${
+                  className={`relative flex min-h-[196px] flex-col justify-between overflow-hidden rounded-xl border p-4 transition-colors duration-150 ${
                     fb
                       ? fb.ok
                         ? "border-verified bg-verified-dim"
                         : "border-redzone bg-redzone-dim"
                       : isCritical
-                        ? "border-redzone bg-panel"
+                        ? `border-redzone bg-panel ${isUrgentKeyTarget ? "ring-1 ring-brass/70" : ""}`
                         : fault
-                          ? "border-brass/70 bg-panel"
+                          ? `border-brass/70 bg-panel ${isUrgentKeyTarget ? "ring-1 ring-brass/70" : ""}`
                           : "border-hairline bg-panel/60"
                   }`}
                 >
@@ -650,52 +732,88 @@ export function RedlineControlTrial({
                       {stationName}
                     </div>
                     {fault ? (
-                      <span
-                        className={`text-sm font-semibold ${
-                          isCritical
-                            ? "text-redzone"
-                            : isNoise
-                              ? "text-ink-muted"
-                              : "text-brass"
-                        }`}
-                      >
-                        {isCritical ? "Critical" : isNoise ? "Unverified" : "Active"}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {isUrgentKeyTarget ? (
+                          <span className="hidden text-xs font-medium text-brass lg:inline">
+                            Key target
+                          </span>
+                        ) : null}
+                        <span
+                          className={`text-sm font-semibold ${
+                            isCritical
+                              ? "text-redzone-ink"
+                              : isNoise
+                                ? "text-ink-muted"
+                                : "text-brass"
+                          }`}
+                        >
+                          {isCritical ? "Critical" : isNoise ? "Unverified" : "Active"}
+                        </span>
+                      </div>
                     ) : (
                       <ShieldCheck className="h-4 w-4 text-verified/80" />
                     )}
                   </div>
 
                   {fault ? (
-                    <div className="mt-3 space-y-3">
+                    <div className="mt-3 space-y-3 pb-1">
                       <div className="flex items-center gap-2 text-base font-medium text-ink">
                         <AlertTriangle
                           className={`h-4 w-4 shrink-0 ${
-                            isCritical ? "text-redzone" : "text-brass"
+                            isCritical ? "text-redzone-ink" : "text-brass"
                           }`}
                         />
                         <span>{fault.faultLabel}</span>
                       </div>
 
                       <div className="grid grid-cols-2 gap-2">
-                        {ACTION_BUTTONS.map((btn) => (
-                          <button
-                            key={btn.id}
-                            type="button"
-                            onClick={() => handleStationAction(fault, btn.id)}
-                            className="rounded-lg border border-hairline-strong bg-studio px-2.5 py-2 text-sm font-medium text-ink transition-colors duration-150 hover:border-brass hover:text-brass"
-                          >
-                            {btn.label}
-                          </button>
-                        ))}
+                        {ACTION_BUTTONS.map((btn) => {
+                          const isIgnore = btn.id === "ignore";
+                          const showKeycap = isIgnore ? isDismissKeyTarget : isUrgentKeyTarget;
+                          return (
+                            <button
+                              key={btn.id}
+                              type="button"
+                              aria-label={isIgnore ? "Dismiss sensor ghost" : btn.label}
+                              onClick={() => handleStationAction(fault, btn.id)}
+                              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-hairline-strong bg-studio px-2.5 py-2 text-sm font-medium text-ink transition-colors duration-150 hover:border-brass hover:text-brass"
+                            >
+                              <span>{isIgnore ? "Dismiss" : btn.label}</span>
+                              {showKeycap ? (
+                                <kbd className="hidden rounded border border-hairline-strong bg-obsidian/70 px-1.5 py-0.5 font-sans text-[11px] font-medium text-brass tabular-nums lg:inline">
+                                  {btn.shortcut}
+                                </kbd>
+                              ) : null}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   ) : (
                     <div className="py-6 text-sm text-ink-muted">Nominal telemetry</div>
                   )}
+
+                  {fault ? (
+                    <div
+                      className="absolute inset-x-0 bottom-0 h-1 bg-hairline"
+                      aria-hidden="true"
+                    >
+                      <div
+                        className={`h-full w-full origin-left transition-transform duration-100 ease-linear ${
+                          isCritical
+                            ? "bg-redzone"
+                            : isNoise
+                              ? "bg-ink-muted/60"
+                              : "bg-brass"
+                        }`}
+                        style={{ transform: `scaleX(${ttlRatio})` }}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               );
-            })}
+              });
+            })()}
           </div>
         </div>
       )}

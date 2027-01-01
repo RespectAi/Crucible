@@ -4,7 +4,6 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, RotateCcw, Swords } from "lucide-react";
 import { StudioHeader } from "@/components/layout/StudioHeader";
-import { PageBackBar } from "@/components/layout/PageBackBar";
 import { TrialRunner } from "@/components/trials/TrialRunner";
 import { requestDebrief } from "@/lib/ai/client";
 import { studioAudio } from "@/lib/audio";
@@ -48,6 +47,12 @@ export default function GauntletPage() {
   const [lastResult, setLastResult] = useState<TrialResult | null>(null);
   const [savedSession, setSavedSession] = useState<ActiveGauntletSession | null>(null);
   const [challengeInfo, setChallengeInfo] = useState<ChallengeParams | null>(null);
+  const [coldOpenReadout, setColdOpenReadout] = useState<{
+    predicted: number;
+    actual: number;
+    gap: number;
+    avgReactionSec: number | null;
+  } | null>(null);
 
   const sessionIdRef = useRef<string>(generateSessionSeed("sess"));
   const completedIndexRef = useRef<number>(-1);
@@ -83,6 +88,35 @@ export default function GauntletPage() {
     const existing = loadActiveSeason();
     if (existing) {
       setSavedSession(existing);
+    }
+
+    try {
+      const rawColdOpen = window.sessionStorage.getItem("crucible_cold_open_v1");
+      if (rawColdOpen) {
+        const parsed = JSON.parse(rawColdOpen) as {
+          predicted?: number;
+          actual?: number;
+          gap?: number;
+          avgReactionSec?: number | null;
+          completedAt?: number;
+        };
+        if (
+          typeof parsed.predicted === "number" &&
+          typeof parsed.actual === "number" &&
+          typeof parsed.gap === "number" &&
+          typeof parsed.completedAt === "number" &&
+          Date.now() - parsed.completedAt < 30 * 60 * 1000
+        ) {
+          setColdOpenReadout({
+            predicted: parsed.predicted,
+            actual: parsed.actual,
+            gap: parsed.gap,
+            avgReactionSec: typeof parsed.avgReactionSec === "number" ? parsed.avgReactionSec : null,
+          });
+        }
+      }
+    } catch {
+      // Ignore storage errors
     }
   }, []);
 
@@ -154,7 +188,7 @@ export default function GauntletPage() {
       results: [],
       challengeInfo,
     });
-    studioAudio.play("confirm");
+    studioAudio.play("verdict");
     setStage("cast");
   }
 
@@ -298,10 +332,7 @@ export default function GauntletPage() {
     <div className="min-h-screen bg-obsidian text-ink">
       <StudioHeader locked={isLockedInGame} />
 
-      <main className="mx-auto max-w-5xl px-5 py-10 sm:px-8 sm:py-14">
-        {!isLockedInGame ? (
-          <PageBackBar fallbackHref="/" backLabel="Back" showHomeLink />
-        ) : null}
+      <main id="main-content" className="mx-auto max-w-5xl px-5 py-10 sm:px-8 sm:py-14">
 
         {stage === "calibrate" && savedSession ? (
           <div className="mb-6 flex flex-col justify-between gap-4 rounded-2xl border border-brass bg-brass-dim p-5 sm:flex-row sm:items-center">
@@ -353,6 +384,21 @@ export default function GauntletPage() {
             <span className="text-xs text-ink-muted tabular-nums">
               Seed locked: {challengeInfo.seed}
             </span>
+          </div>
+        ) : null}
+
+        {stage === "calibrate" && coldOpenReadout ? (
+          <div className="mb-6 rounded-xl border border-hairline-strong bg-panel px-5 py-3.5 text-sm text-ink tabular-nums">
+            <span className="font-semibold text-brass">12-second Cold Open readout:</span>{" "}
+            predicted {coldOpenReadout.predicted}%, actual {coldOpenReadout.actual}% (
+            <span
+              className={
+                coldOpenReadout.gap >= 0 ? "font-semibold text-verified" : "font-semibold text-redzone-ink"
+              }
+            >
+              {coldOpenReadout.gap >= 0 ? `+${coldOpenReadout.gap}%` : `${coldOpenReadout.gap}%`} gap
+            </span>
+            ) under fault surge.
           </div>
         ) : null}
 
